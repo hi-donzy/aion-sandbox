@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>aion-sandbox · Sovereign Ring</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-dot" id="conn-dot"></span>
+        <h1>aion-sandbox</h1>
+        <span class="subtitle">Sovereign Ring Console</span>
+      </div>
+      <div class="topbar-actions">
+        <span id="conn-badge" class="badge">Connecting...</span>
+        <button id="refresh-btn" class="btn btn-secondary" type="button">Refresh</button>
+      </div>
+    </header>
+
+    <main class="container">
+      <div id="banner" class="banner hidden" role="status"></div>
+
+      <section class="grid-two">
+        <article class="card">
+          <div class="card-header">
+            <h2>Remote Kernel</h2>
+            <span id="judge-mode" class="pill">--</span>
+          </div>
+          <dl class="kv">
+            <dt>Remote</dt>
+            <dd id="remote-url" class="mono">--</dd>
+            <dt>Kernel</dt>
+            <dd id="kernel-info" class="mono">--</dd>
+            <dt>Base State</dt>
+            <dd id="base-state" class="mono">--</dd>
+            <dt>Enrolled Rings</dt>
+            <dd id="enrolled-count" class="mono">--</dd>
+          </dl>
+        </article>
+
+        <article class="card">
+          <div class="card-header">
+            <h2>Browser Ring Identity</h2>
+            <button id="enroll-btn" class="btn btn-primary" type="button">Enroll Ring</button>
+          </div>
+          <dl class="kv">
+            <dt>Ring ID</dt>
+            <dd id="ring-id" class="mono">--</dd>
+            <dt>Public Key (Ed25519)</dt>
+            <dd id="ring-pub" class="mono truncate">--</dd>
+            <dt>Key Storage</dt>
+            <dd class="mono">WebCrypto (extractable: false, IndexedDB)</dd>
+            <dt>WebAuthn Gate</dt>
+            <dd id="webauthn-status" class="mono">--</dd>
+          </dl>
+        </article>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Workspace</h2>
+        </div>
+        <form id="repo-form" class="repo-bar">
+          <label for="repo-input">Repo Directory</label>
+          <input
+            id="repo-input"
+            type="text"
+            placeholder="(default boled workspace)"
+            autocomplete="off"
+          />
+          <button class="btn btn-secondary" type="submit">Load</button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Pending Proposals</h2>
+          <span id="pending-rev" class="mono muted">--</span>
+        </div>
+        <div id="pending-list" class="stack">
+          <p class="muted">Loading pending proposals...</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Recent Log / Scars</h2>
+          <span id="log-count" class="mono muted">0 entries</span>
+        </div>
+        <div id="log-list" class="log-list">
+          <p class="muted">Loading ledger...</p>
+        </div>
+      </section>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

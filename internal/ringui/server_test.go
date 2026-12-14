@@ -1,0 +1,249 @@
+package ringui_test
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/hi-donzy/aion-sandbox/internal/client"
+	"github.com/hi-donzy/aion-sandbox/internal/ringui"
+)
+
+func TestValidateLoopbackListen(t *testing.T) {
+	valid := []string{"127.0.0.1:49990", "localhost:49990", "[::1]:49990"}
+	for _, addr := range valid {
+		if err := ringui.ValidateLoopbackListen(addr); err != nil {
+			t.Errorf("expected %q to be valid, got %v", addr, err)
+		}
+	}
+
+	invalid := []string{"", ":49990", "0.0.0.0:49990", "192.168.1.5:49990", "example.com:49990"}
+	for _, addr := range invalid {
+		if err := ringui.ValidateLoopbackListen(addr); err == nil {
+			t.Errorf("expected %q to be rejected", addr)
+		}
+	}
+}
+
+func TestRingUISecurityAndProxying(t *testing.T) {
+	boled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Authorization"); got != "Bearer super-secret-bole-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "AionOS", Kernel: "Bole", BaseState: "base-0"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-1", PublicKeyHex: "aa"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/rings":
+			var id client.RingIdentity
+			_ = json.NewDecoder(r.Body).Decode(&id)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(client.EnrollRingResponse{Enrolled: id})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/pending":
+			_ = json.NewEncoder(w).Encode(client.PendingResponse{Revision: "r1", Base: "base-0"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/log":
+			_ = json.NewEncoder(w).Encode([]client.LogEntry{{Seq: 1, Kind: "GOAL", Summary: "started"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/collapse":
+			_ = json.NewEncoder(w).Encode(client.CollapseResponse{NewBase: "base-1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/discard":
+			_ = json.NewEncoder(w).Encode(client.DiscardResponse{Status: "discarded", BranchID: "b1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer boled.Close()
+
+	cli, err := client.New(client.Config{
+		RemoteURL: boled.URL,
+		Token:     "super-secret-bole-token",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := ringui.NewServer(cli, "127.0.0.1:49990")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. Static asset + CSP headers + no token leak.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET / status=%d", rec.Code)
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("unexpected CSP header: %q", csp)
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options: nosniff")
+	}
+
+	for _, asset := range []string{"/ring_crypto.js", "/app.js", "/style.css"} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990"+asset, nil)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s status=%d", asset, w.Code)
+		}
+	}
+
+	// 2. Non-loopback Host header rejected.
+	badHostReq := httptest.NewRequest(http.MethodGet, "http://evil.example:49990/api/status", nil)
+	badHostRec := httptest.NewRecorder()
+	h.ServeHTTP(badHostRec, badHostReq)
+	if badHostRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback Host, got %d", badHostRec.Code)
+	}
+
+	// 3. CSRF Origin check on POST /api/*.
+	for _, origin := range []string{"", "https://evil.example"} {
+		postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/discard", strings.NewReader(`{"branch_id":"b1"}`))
+		if origin != "" {
+			postReq.Header.Set("Origin", origin)
+		}
+		postRec := httptest.NewRecorder()
+		h.ServeHTTP(postRec, postReq)
+		if postRec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for Origin=%q, got %d", origin, postRec.Code)
+		}
+	}
+
+	// 4. GET /api/status succeeds and never leaks BOLE_TOKEN.
+	stReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/status", nil)
+	stRec := httptest.NewRecorder()
+	h.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/status=%d body=%s", stRec.Code, stRec.Body.String())
+	}
+	if strings.Contains(stRec.Body.String(), "super-secret-bole-token") {
+		t.Fatal("BOLE_TOKEN leaked in /api/status response")
+	}
+
+	// 5. POST /api/rings, /api/collapse, /api/discard with loopback Origin succeed.
+	enrollReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/rings", strings.NewReader(`{"ring_id":"ring-x","device_label":"browser","public_key_hex":"abcd"}`))
+	enrollReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	enrollRec := httptest.NewRecorder()
+	h.ServeHTTP(enrollRec, enrollReq)
+	if enrollRec.Code != http.StatusCreated {
+		t.Fatalf("POST /api/rings=%d body=%s", enrollRec.Code, enrollRec.Body.String())
+	}
+
+	colReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/collapse", strings.NewReader(`{"repo_dir":"/r","branch_id":"b1","seal":{"signature_hex":"ff"}}`))
+	colReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	colRec := httptest.NewRecorder()
+	h.ServeHTTP(colRec, colReq)
+	if colRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/collapse=%d body=%s", colRec.Code, colRec.Body.String())
+	}
+
+	discReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/discard", strings.NewReader(`{"repo_dir":"/r","branch_id":"b1","reason":"nope"}`))
+	discReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	discRec := httptest.NewRecorder()
+	h.ServeHTTP(discRec, discReq)
+	if discRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/discard=%d body=%s", discRec.Code, discRec.Body.String())
+	}
+}
+
+func TestRingCryptoJSCanonicalSealV3Vector(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH; skipping cross-language WebCrypto Ed25519 test")
+	}
+
+	cryptoJSPath, err := filepath.Abs(filepath.Join("static", "ring_crypto.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import { generateEphemeralWebCryptoRing, signRingSeal } from "file://` + filepath.ToSlash(cryptoJSPath) + `";
+
+const handle = await generateEphemeralWebCryptoRing("test-node-ring");
+const proof = {
+  judge_id: "judge-1",
+  revision: "r7",
+  base: "base-abc",
+  diff_digest: "dd1",
+  draft_digest: "dr1",
+  proposal_digest: "prop-999",
+  brief: {
+    policy_version: "policy-v3.1",
+    revision: "r7",
+    base: "base-abc",
+    files_changed: ["a.go", "b.go"],
+    draft_previews: ["email:user@example.com"],
+    taint_level: 1,
+    rule_id: "cli-rule",
+    residual_count: 0,
+    summary_digest: "sum-123"
+  },
+  probe_output: "PASS",
+  signature_hex: "proofsig-deadbeef",
+  verified_at: "2026-01-01T00:00:00Z"
+};
+const seal = await signRingSeal(handle.privateKey, handle.identity, proof, "apv-fixed123", 300, 1700000000);
+console.log(JSON.stringify({ identity: handle.identity, seal }));
+`
+
+	cmd := exec.Command(nodeBin, "--input-type=module", "-e", script)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("node execution failed: %v\nstderr: %s", err, stderr.String())
+	}
+
+	var out struct {
+		Identity client.RingIdentity `json:"identity"`
+		Seal     client.RingSeal     `json:"seal"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+		t.Fatalf("decode node output: %v\nraw: %s", err, stdout.String())
+	}
+
+	canonicalView := "policy=policy-v3.1\nrevision=r7\nbase=base-abc\ntaint=1\nrule=cli-rule\nresidual=0\nfiles=2\nf:a.go\nf:b.go\noutbox=1\nd:email:user@example.com\n"
+	viewSum := sha256.Sum256([]byte(canonicalView))
+	expectedDisplayDigest := hex.EncodeToString(viewSum[:])
+	if out.Seal.DisplayDigest != expectedDisplayDigest {
+		t.Fatalf("display_digest mismatch:\n got: %s\nwant: %s", out.Seal.DisplayDigest, expectedDisplayDigest)
+	}
+
+	payload := "aios-ring-seal-v3|" +
+		out.Identity.RingID + "|" +
+		"r7|" +
+		"base-abc|" +
+		"prop-999|" +
+		"proofsig-deadbeef|" +
+		"policy-v3.1|" +
+		expectedDisplayDigest + "|" +
+		"apv-fixed123|" +
+		"1700000300"
+
+	pubBytes, err := hex.DecodeString(out.Identity.PublicKeyHex)
+	if err != nil || len(pubBytes) != ed25519.PublicKeySize {
+		t.Fatalf("invalid public_key_hex: %v (len=%d)", err, len(pubBytes))
+	}
+	sigBytes, err := hex.DecodeString(out.Seal.SignatureHex)
+	if err != nil || len(sigBytes) != ed25519.SignatureSize {
+		t.Fatalf("invalid signature_hex: %v (len=%d)", err, len(sigBytes))
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(payload), sigBytes) {
+		t.Fatalf("Go ed25519.Verify failed for JS-signed aios-ring-seal-v3 payload %q", payload)
+	}
+}
