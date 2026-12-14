@@ -1,0 +1,249 @@
+package client
+
+import (
+	"fmt"
+	"time"
+)
+
+// HealthResponse mirrors GET /health from boled.
+type HealthResponse struct {
+	Status             string `json:"status"`
+	AuthRequired       bool   `json:"authRequired"`
+	AuthorityKeyID     string `json:"authorityKeyID,omitempty"`
+	SignatureAlgorithm string `json:"signatureAlgorithm,omitempty"`
+}
+
+// ArchitectureResponse mirrors GET /v2/architecture from boled.
+type ArchitectureResponse struct {
+	OS             string   `json:"os"`
+	Kernel         string   `json:"kernel"`
+	Version        string   `json:"version"`
+	Modules        []string `json:"modules"`
+	Signals        []string `json:"signals"`
+	Drivers        []string `json:"drivers"`
+	MicroVMReady   bool     `json:"microVMReady"`
+	ContainerReady bool     `json:"containerReady"`
+	JudgeMode      string   `json:"judgeMode"`
+	PairedRings    int      `json:"pairedRings"`
+	JudgeID        string   `json:"judgeID"`
+	BaseState      string   `json:"baseState"`
+	LogEntries     int      `json:"logEntries"`
+}
+
+// RingIdentity is the public key identity enrolled with boled (never contains private key).
+type RingIdentity struct {
+	RingID       string `json:"ring_id"`
+	DeviceLabel  string `json:"device_label"`
+	PublicKeyHex string `json:"public_key_hex"`
+}
+
+// EnrollRingResponse mirrors POST /v2/rings from boled.
+type EnrollRingResponse struct {
+	Enrolled RingIdentity `json:"enrolled"`
+}
+
+// RuleSuite defines the immutable acceptance standard guarded by Judge.
+type RuleSuite struct {
+	ID              string   `json:"id"`
+	PolicyVersion   string   `json:"policy_version,omitempty"`
+	Command         string   `json:"command"`
+	ExplicitNA      bool     `json:"explicit_na,omitempty"`
+	ProtectedPaths  []string `json:"protected_paths"`
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
+}
+
+// Quota defines physical resource limits for a sandboxed Box execution.
+type Quota struct {
+	MaxSteps      int           `json:"max_steps"`
+	MaxTokens     int           `json:"max_tokens"`
+	MaxCostMicros int64         `json:"max_cost_micros"`
+	MaxWallTime   time.Duration `json:"max_wall_time"`
+	MaxDiskBytes  int64         `json:"max_disk_bytes"`
+}
+
+// DefaultQuota returns conservative default resource limits for a Box run.
+func DefaultQuota() Quota {
+	return Quota{
+		MaxSteps:      32,
+		MaxTokens:     128_000,
+		MaxCostMicros: 1_000_000,
+		MaxWallTime:   5 * time.Minute,
+		MaxDiskBytes:  256 * 1024 * 1024,
+	}
+}
+
+// Goal represents a Ring-dispatched task specification for POST /v2/evolve.
+type Goal struct {
+	ID           string    `json:"id"`
+	Objective    string    `json:"objective"`
+	AllowedHosts []string  `json:"allowed_hosts,omitempty"`
+	Rules        RuleSuite `json:"rules"`
+	HighRisk     bool      `json:"high_risk"`
+	Quota        Quota     `json:"quota"`
+	IssuedByRing string    `json:"issued_by_ring"`
+	IssuedAt     time.Time `json:"issued_at"`
+}
+
+// JudgeBrief is the decision-injective summary rendered for human Ring signing.
+type JudgeBrief struct {
+	PolicyVersion string   `json:"policy_version"`
+	Revision      string   `json:"revision,omitempty"`
+	Base          string   `json:"base"`
+	FilesChanged  []string `json:"files_changed"`
+	DraftPreviews []string `json:"draft_previews"`
+	TaintLevel    int      `json:"taint_level"`
+	RuleID        string   `json:"rule_id"`
+	ResidualCount int      `json:"residual_count"`
+	DisplayDigest string   `json:"display_digest"`
+	SummaryDigest string   `json:"summary_digest"`
+}
+
+// JudgeProof is emitted by Judge when clean-room verification passes with 0 residuals.
+type JudgeProof struct {
+	JudgeID        string     `json:"judge_id"`
+	Revision       string     `json:"revision,omitempty"`
+	Base           string     `json:"base"`
+	DiffDigest     string     `json:"diff_digest"`
+	DraftDigest    string     `json:"draft_digest"`
+	ProposalDigest string     `json:"proposal_digest"`
+	Brief          JudgeBrief `json:"brief"`
+	ProbeOutput    string     `json:"probe_output"`
+	SignatureHex   string     `json:"signature_hex"`
+	VerifiedAt     time.Time  `json:"verified_at"`
+}
+
+// Scar captures why Judge pruned a failed candidate branch.
+type Scar struct {
+	Base           string    `json:"base"`
+	DiffDigest     string    `json:"diff_digest"`
+	ProposalDigest string    `json:"proposal_digest,omitempty"`
+	Reason         string    `json:"reason"`
+	Output         string    `json:"output,omitempty"`
+	PrunedAt       time.Time `json:"pruned_at"`
+}
+
+// CandidateSummary represents a verified branch awaiting a Ring Seal.
+type CandidateSummary struct {
+	BranchID     string     `json:"branch_id"`
+	GoalID       string     `json:"goal_id"`
+	ComposedFrom []string   `json:"composed_from,omitempty"`
+	Proof        JudgeProof `json:"proof"`
+	ReadSet      []string   `json:"read_set,omitempty"`
+	ReadSetKnown bool       `json:"read_set_known"`
+}
+
+// PendingResponse mirrors GET /v2/pending from boled.
+type PendingResponse struct {
+	Revision    string             `json:"revision"`
+	Base        string             `json:"base"`
+	Candidates  []CandidateSummary `json:"candidates"`
+	Obligations []any              `json:"obligations"`
+}
+
+// LogEntry mirrors an immutable ledger entry returned by GET /v2/log.
+type LogEntry struct {
+	SchemaVersion int       `json:"schema_version,omitempty"`
+	Seq           uint64    `json:"seq"`
+	Kind          string    `json:"kind"`
+	TaskID        string    `json:"task_id,omitempty"`
+	TxID          string    `json:"tx_id,omitempty"`
+	WalTxID       string    `json:"wal_tx_id,omitempty"`
+	Revision      string    `json:"revision,omitempty"`
+	BaseState     string    `json:"base_state,omitempty"`
+	DiffDigest    string    `json:"diff_digest,omitempty"`
+	ApprovalID    string    `json:"approval_id,omitempty"`
+	ActionID      string    `json:"action_id,omitempty"`
+	SlotKey       string    `json:"slot_key,omitempty"`
+	SlotKnown     bool      `json:"slot_known,omitempty"`
+	Status        string    `json:"status,omitempty"`
+	Summary       string    `json:"summary"`
+	Provenance    string    `json:"provenance_sha256,omitempty"`
+	TaintLevel    int       `json:"taint_level"`
+	PrevHash      string    `json:"prev_hash"`
+	EntryHash     string    `json:"entry_hash"`
+	CreatedAt     time.Time `json:"created_at"`
+}
+
+// EvolveRequest is the payload for POST /v2/evolve.
+type EvolveRequest struct {
+	RepoDir   string `json:"repo_dir"`
+	BranchID  string `json:"branch_id,omitempty"`
+	ImageName string `json:"image_name,omitempty"`
+	Command   string `json:"command"`
+	Goal      Goal   `json:"goal"`
+}
+
+// EvolveResponse is the payload returned by POST /v2/evolve.
+type EvolveResponse struct {
+	Status   string      `json:"status"`
+	BranchID string      `json:"branch_id"`
+	Driver   string      `json:"driver"`
+	Output   string      `json:"output"`
+	Error    string      `json:"error,omitempty"`
+	Proof    *JudgeProof `json:"proof,omitempty"`
+	Scar     *Scar       `json:"scar,omitempty"`
+}
+
+// RingSeal is the Ed25519 signature over canonical aios-ring-seal-v3| payload.
+type RingSeal struct {
+	RingID         string    `json:"ring_id"`
+	Revision       string    `json:"revision"`
+	Base           string    `json:"base"`
+	ProposalDigest string    `json:"proposal_digest"`
+	ProofSigHex    string    `json:"proof_sig_hex"`
+	PolicyVersion  string    `json:"policy_version"`
+	DisplayDigest  string    `json:"display_digest"`
+	SummaryDigest  string    `json:"summary_digest"`
+	ApprovalID     string    `json:"approval_id"`
+	ExpiresAt      time.Time `json:"expires_at"`
+	SignatureHex   string    `json:"signature_hex"`
+	SealedAt       time.Time `json:"sealed_at"`
+}
+
+// CollapseRequest is the payload for POST /v2/collapse.
+type CollapseRequest struct {
+	RepoDir  string   `json:"repo_dir"`
+	TxID     string   `json:"tx_id,omitempty"`
+	BranchID string   `json:"branch_id"`
+	Seal     RingSeal `json:"seal"`
+}
+
+// CollapseResponse is the payload returned by POST /v2/collapse.
+type CollapseResponse struct {
+	TxID        string            `json:"tx_id,omitempty"`
+	NewRevision string            `json:"new_revision,omitempty"`
+	NewBase     string            `json:"new_base"`
+	Receipts    map[string]string `json:"receipts,omitempty"`
+	Errors      map[string]string `json:"delivery_errors,omitempty"`
+}
+
+// DiscardRequest is the payload for POST /v2/discard.
+type DiscardRequest struct {
+	RepoDir  string `json:"repo_dir"`
+	BranchID string `json:"branch_id"`
+	Reason   string `json:"reason"`
+}
+
+// DiscardResponse is the payload returned by POST /v2/discard.
+type DiscardResponse struct {
+	Status   string `json:"status"`
+	BranchID string `json:"branch_id"`
+}
+
+// APIError represents an HTTP error response from boled.
+type APIError struct {
+	StatusCode int
+	Message    string
+	Output     string
+	RawBody    string
+}
+
+func (e *APIError) Error() string {
+	if e.Message != "" {
+		return fmt.Sprintf("boled HTTP %d: %s", e.StatusCode, e.Message)
+	}
+	if e.RawBody != "" {
+		return fmt.Sprintf("boled HTTP %d: %s", e.StatusCode, e.RawBody)
+	}
+	return fmt.Sprintf("boled HTTP %d", e.StatusCode)
+}

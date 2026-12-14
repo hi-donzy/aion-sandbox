@@ -1,0 +1,286 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+const maxResponseBytes = 16 << 20 // 16 MiB
+
+// Config configures a pinned TLS 1.3 boled /v2/* client.
+type Config struct {
+	RemoteURL  string
+	CACertPath string
+	Token      string
+	TokenFile  string
+	Timeout    time.Duration
+}
+
+// Client communicates with boled exclusively over its public HTTPS /v2/* wire protocol.
+type Client struct {
+	baseURL    string
+	token      string
+	httpClient *http.Client
+}
+
+// New constructs a fail-closed boled client.
+// Remote https:// URLs require a valid PEM CA certificate file and pin TLS 1.3 exclusively to it.
+// Remote http:// URLs are rejected unless the host is loopback (127.0.0.1, ::1, or localhost).
+func New(cfg Config) (*Client, error) {
+	rawURL := strings.TrimSpace(cfg.RemoteURL)
+	if rawURL == "" {
+		return nil, errors.New("client: remote URL is required")
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, fmt.Errorf("client: invalid remote URL: %w", err)
+	}
+	if u.Host == "" {
+		return nil, errors.New("client: remote URL must include host")
+	}
+
+	var tlsCfg *tls.Config
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		caPath := strings.TrimSpace(cfg.CACertPath)
+		if caPath == "" {
+			return nil, errors.New("client: https remote requires CA certificate pinning (--ca-cert / BOLE_CA_CERT)")
+		}
+		pemBytes, err := os.ReadFile(caPath)
+		if err != nil {
+			return nil, fmt.Errorf("client: read CA cert %q: %w", caPath, err)
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pemBytes) {
+			return nil, fmt.Errorf("client: no valid PEM certificates found in %q", caPath)
+		}
+		tlsCfg = &tls.Config{
+			MinVersion: tls.VersionTLS13,
+			RootCAs:    pool,
+		}
+	case "http":
+		if !IsLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("client: plaintext http:// is forbidden for non-loopback host %q (use https:// with --ca-cert)", u.Hostname())
+		}
+	default:
+		return nil, fmt.Errorf("client: unsupported URL scheme %q (must be https or loopback http)", u.Scheme)
+	}
+
+	token, err := resolveToken(cfg.Token, cfg.TokenFile)
+	if err != nil {
+		return nil, err
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSClientConfig:     tlsCfg,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+
+	return &Client{
+		baseURL: strings.TrimRight(u.String(), "/"),
+		token:   token,
+		httpClient: &http.Client{
+			Timeout:   timeout,
+			Transport: transport,
+		},
+	}, nil
+}
+
+// BaseURL returns the normalized base URL of the remote boled daemon.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+// IsLoopbackHost reports whether host is localhost or a loopback IP address.
+func IsLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	h = strings.Trim(h, "[]")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+func resolveToken(token, tokenFile string) (string, error) {
+	if t := strings.TrimSpace(token); t != "" {
+		return t, nil
+	}
+	if tf := strings.TrimSpace(tokenFile); tf != "" {
+		b, err := os.ReadFile(tf)
+		if err != nil {
+			return "", fmt.Errorf("client: read token file %q: %w", tf, err)
+		}
+		t := strings.TrimSpace(string(b))
+		if t == "" {
+			return "", fmt.Errorf("client: token file %q is empty", tf)
+		}
+		return t, nil
+	}
+	return "", nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
+	var bodyReader io.Reader
+	if reqBody != nil {
+		data, err := json.Marshal(reqBody)
+		if err != nil {
+			return fmt.Errorf("client: marshal request: %w", err)
+		}
+		bodyReader = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
+	if err != nil {
+		return fmt.Errorf("client: build request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return fmt.Errorf("client: read response: %w", err)
+	}
+
+	if resp.StatusCode >= 400 {
+		apiErr := &APIError{
+			StatusCode: resp.StatusCode,
+			RawBody:    strings.TrimSpace(string(raw)),
+		}
+		var errPayload struct {
+			Error  string `json:"error"`
+			Output string `json:"output"`
+		}
+		if json.Unmarshal(raw, &errPayload) == nil {
+			apiErr.Message = errPayload.Error
+			apiErr.Output = errPayload.Output
+		}
+		return apiErr
+	}
+
+	if respBody != nil && len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, respBody); err != nil {
+			return fmt.Errorf("client: decode response from %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+// Health queries GET /health.
+func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
+	var out HealthResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/health", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Architecture queries GET /v2/architecture.
+func (c *Client) Architecture(ctx context.Context) (*ArchitectureResponse, error) {
+	var out ArchitectureResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v2/architecture", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListRings queries GET /v2/rings.
+func (c *Client) ListRings(ctx context.Context) ([]RingIdentity, error) {
+	var out []RingIdentity
+	if err := c.doJSON(ctx, http.MethodGet, "/v2/rings", nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// EnrollRing submits POST /v2/rings.
+func (c *Client) EnrollRing(ctx context.Context, id RingIdentity) (*EnrollRingResponse, error) {
+	var out EnrollRingResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/rings", id, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Pending queries GET /v2/pending.
+func (c *Client) Pending(ctx context.Context, repoDir string) (*PendingResponse, error) {
+	path := "/v2/pending"
+	if repoDir != "" {
+		path += "?repoDir=" + url.QueryEscape(repoDir)
+	}
+	var out PendingResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Log queries GET /v2/log.
+func (c *Client) Log(ctx context.Context, repoDir string) ([]LogEntry, error) {
+	path := "/v2/log"
+	if repoDir != "" {
+		path += "?repoDir=" + url.QueryEscape(repoDir)
+	}
+	var out []LogEntry
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// Evolve submits POST /v2/evolve.
+func (c *Client) Evolve(ctx context.Context, req EvolveRequest) (*EvolveResponse, error) {
+	var out EvolveResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/evolve", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Collapse submits POST /v2/collapse.
+func (c *Client) Collapse(ctx context.Context, req CollapseRequest) (*CollapseResponse, error) {
+	var out CollapseResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/collapse", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Discard submits POST /v2/discard.
+func (c *Client) Discard(ctx context.Context, req DiscardRequest) (*DiscardResponse, error) {
+	var out DiscardResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/discard", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
