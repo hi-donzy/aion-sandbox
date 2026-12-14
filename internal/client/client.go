@@ -101,6 +101,9 @@ func New(cfg Config) (*Client, error) {
 		httpClient: &http.Client{
 			Timeout:   timeout,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}, nil
 }
@@ -172,7 +175,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		return fmt.Errorf("client: read response: %w", err)
 	}
 
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		apiErr := &APIError{
 			StatusCode: resp.StatusCode,
 			RawBody:    strings.TrimSpace(string(raw)),

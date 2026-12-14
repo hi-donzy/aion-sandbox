@@ -151,8 +151,12 @@ function renderPending(data) {
 
     const meta = document.createElement("dl");
     meta.className = "kv";
+    const drafts = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
     const rows = [
+      ["Base", brief.base || proof.base || "--"],
+      ["Policy Version", brief.policy_version || "policy-v3.1"],
       ["Files Changed", (brief.files_changed || []).join(", ") || "none"],
+      ["Outbox Previews", drafts.length > 0 ? drafts.join(" | ") : "0 (none)"],
       ["Rule ID", brief.rule_id || "--"],
       ["Taint / Residuals", `taint=${brief.taint_level ?? 0} · residuals=${brief.residual_count ?? 0}`],
       ["Summary Digest", brief.summary_digest || "--"],

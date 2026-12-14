@@ -274,6 +274,7 @@ export async function requireUserPresence(identity, proof) {
     if (!ok) {
       throw new Error("Signing aborted by human operator");
     }
+    return "confirm";
   }
-  return "confirm";
+  throw new Error("Signing aborted: human presence verification unavailable (requires WebAuthn or interactive confirm)");
 }

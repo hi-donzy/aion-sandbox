@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -20,7 +19,7 @@ import (
 var staticFS embed.FS
 
 const (
-	cspHeader = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'"
+	cspHeader = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 	maxReqLen = 4 << 20 // 4 MiB
 )
 
@@ -143,8 +142,8 @@ func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			w.Header().Set("Cache-Control", "no-store")
 			if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodPatch || r.Method == http.MethodDelete {
-				if !isLoopbackOrigin(r.Header.Get("Origin")) {
-					writeJSONError(w, http.StatusForbidden, "forbidden: missing or non-loopback Origin header")
+				if !isExactSameOrigin(r.Header.Get("Origin"), r.Host) {
+					writeJSONError(w, http.StatusForbidden, "forbidden: missing or mismatched Origin header")
 					return
 				}
 			}
@@ -165,19 +164,13 @@ func isLoopbackHostHeader(hostHeader string) bool {
 	return client.IsLoopbackHost(h)
 }
 
-func isLoopbackOrigin(origin string) bool {
+func isExactSameOrigin(origin, reqHost string) bool {
 	o := strings.TrimSpace(origin)
-	if o == "" || o == "null" {
+	h := strings.TrimSpace(reqHost)
+	if o == "" || h == "" || !isLoopbackHostHeader(h) {
 		return false
 	}
-	u, err := url.Parse(o)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
-	}
-	return client.IsLoopbackHost(u.Hostname())
+	return o == "http://"+h
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {

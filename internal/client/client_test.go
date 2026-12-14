@@ -229,3 +229,29 @@ func TestClientTokenAndWireMethods(t *testing.T) {
 		t.Fatalf("expected 401 APIError, got %v", err)
 	}
 }
+
+func TestClientDoesNotFollowRedirects(t *testing.T) {
+	var hitTarget bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirected" {
+			hitTarget = true
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok"})
+			return
+		}
+		http.Redirect(w, r, "/redirected", http.StatusFound)
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.Health(context.Background())
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusFound {
+		t.Fatalf("expected 302 APIError without following redirect, got %v", err)
+	}
+	if hitTarget {
+		t.Fatal("client followed HTTP redirect when redirects must be disabled")
+	}
+}

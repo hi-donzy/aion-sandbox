@@ -86,7 +86,9 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET / status=%d", rec.Code)
 	}
-	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") {
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-ancestors 'none'") ||
+		!strings.Contains(csp, "base-uri 'none'") ||
+		!strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("unexpected CSP header: %q", csp)
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
@@ -110,8 +112,14 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 		t.Fatalf("expected 403 for non-loopback Host, got %d", badHostRec.Code)
 	}
 
-	// 3. CSRF Origin check on POST /api/*.
-	for _, origin := range []string{"", "https://evil.example"} {
+	// 3. CSRF Origin check on POST /api/* (must match http://<r.Host> exactly).
+	for _, origin := range []string{
+		"",
+		"https://evil.example",
+		"http://127.0.0.1:9999",
+		"https://127.0.0.1:49990",
+		"http://localhost:49990",
+	} {
 		postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/discard", strings.NewReader(`{"branch_id":"b1"}`))
 		if origin != "" {
 			postReq.Header.Set("Origin", origin)
@@ -245,5 +253,27 @@ console.log(JSON.stringify({ identity: handle.identity, seal }));
 	}
 	if !ed25519.Verify(ed25519.PublicKey(pubBytes), []byte(payload), sigBytes) {
 		t.Fatalf("Go ed25519.Verify failed for JS-signed aios-ring-seal-v3 payload %q", payload)
+	}
+
+	// Verify requireUserPresence fails closed when neither WebAuthn nor window.confirm is available.
+	presenceScript := `
+import { generateEphemeralWebCryptoRing, requireUserPresence } from "file://` + filepath.ToSlash(cryptoJSPath) + `";
+const handle = await generateEphemeralWebCryptoRing("test-node-ring");
+try {
+  await requireUserPresence(handle.identity, { brief: { base: "b0", files_changed: [], draft_previews: [], taint_level: 0, residual_count: 0 } });
+  process.exit(1);
+} catch (err) {
+  console.log(err.message);
+}
+`
+	pCmd := exec.Command(nodeBin, "--input-type=module", "-e", presenceScript)
+	var pOut, pErr bytes.Buffer
+	pCmd.Stdout = &pOut
+	pCmd.Stderr = &pErr
+	if err := pCmd.Run(); err != nil {
+		t.Fatalf("requireUserPresence fail-closed check failed: %v (stdout=%s stderr=%s)", err, pOut.String(), pErr.String())
+	}
+	if !strings.Contains(pOut.String(), "human presence verification unavailable") {
+		t.Fatalf("unexpected error message from requireUserPresence: %q", pOut.String())
 	}
 }

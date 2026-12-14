@@ -166,8 +166,10 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		branchID  string
 		imageName string
 		objective string
+		ringID    string
 		timeout   time.Duration
 	)
+	ringID = strings.TrimSpace(getenv("BOLE_RING_ID"))
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	bindSharedFlags(fs, &shared, getenv)
@@ -176,6 +178,7 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 	fs.StringVar(&branchID, "branch", "", "optional candidate branch ID")
 	fs.StringVar(&imageName, "image", "", "optional sandbox image name")
 	fs.StringVar(&objective, "objective", "", "optional goal objective description")
+	fs.StringVar(&ringID, "ring-id", ringID, "enrolled Ring ID (env: BOLE_RING_ID)")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "wall-clock timeout for sandboxed run")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -184,8 +187,7 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		return 2
 	}
 
-	cmdArgs := fs.Args()
-	agentCmd := strings.TrimSpace(strings.Join(cmdArgs, " "))
+	agentCmd := formatAgentCommand(fs.Args())
 	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(ruleCmd) == "" || agentCmd == "" {
 		fmt.Fprintln(stderr, "error: --repo, --rule, and -- <agent-cmd...> are required")
 		return 2
@@ -199,6 +201,12 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	resolvedRingID, err := resolveRingID(runCtx, cli, ringID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
 
 	quota := client.DefaultQuota()
 	quota.MaxWallTime = timeout
@@ -219,7 +227,7 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 				Command: ruleCmd,
 			},
 			Quota:        quota,
-			IssuedByRing: "cli",
+			IssuedByRing: resolvedRingID,
 			IssuedAt:     time.Now().UTC(),
 		},
 	}
@@ -297,4 +305,62 @@ func runRing(ctx context.Context, args []string, shared sharedFlags, getenv func
 		return 1
 	}
 	return 0
+}
+
+func resolveRingID(ctx context.Context, cli *client.Client, explicit string) (string, error) {
+	if id := strings.TrimSpace(explicit); id != "" {
+		return id, nil
+	}
+	rings, err := cli.ListRings(ctx)
+	if err != nil {
+		return "", fmt.Errorf("list enrolled rings: %w", err)
+	}
+	switch len(rings) {
+	case 0:
+		return "", errors.New("no Rings enrolled on boled; enroll a Ring via `aion-sandbox ring` or pass --ring-id")
+	case 1:
+		return rings[0].RingID, nil
+	default:
+		ids := make([]string, 0, len(rings))
+		for _, r := range rings {
+			ids = append(ids, r.RingID)
+		}
+		return "", fmt.Errorf("multiple Rings enrolled (%s); pass --ring-id or set BOLE_RING_ID", strings.Join(ids, ", "))
+	}
+}
+
+func formatAgentCommand(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	if len(args) == 1 {
+		return strings.TrimSpace(args[0])
+	}
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		quoted[i] = posixQuote(a)
+	}
+	return strings.TrimSpace(strings.Join(quoted, " "))
+}
+
+func posixQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			strings.ContainsRune("_@%+=:,./-", rune(c))
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
