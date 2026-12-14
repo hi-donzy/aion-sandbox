@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -283,6 +284,27 @@ func (c *Client) Collapse(ctx context.Context, req CollapseRequest) (*CollapseRe
 func (c *Client) Discard(ctx context.Context, req DiscardRequest) (*DiscardResponse, error) {
 	var out DiscardResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v2/discard", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Diff queries GET /v2/diff for a pending candidate branch.
+func (c *Client) Diff(ctx context.Context, repoDir, branch string, maxBytes int) (*DiffResponse, error) {
+	b := strings.TrimSpace(branch)
+	if b == "" {
+		return nil, errors.New("client: branch is required")
+	}
+	q := url.Values{}
+	if repoDir != "" {
+		q.Set("repoDir", repoDir)
+	}
+	q.Set("branch", b)
+	if maxBytes > 0 {
+		q.Set("maxBytes", strconv.Itoa(maxBytes))
+	}
+	var out DiffResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v2/diff?"+q.Encode(), nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

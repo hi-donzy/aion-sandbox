@@ -255,3 +255,112 @@ func TestClientDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal("client followed HTTP redirect when redirects must be disabled")
 	}
 }
+
+func TestClientDiff(t *testing.T) {
+	var hitCount int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount++
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/diff" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		switch q.Get("branch") {
+		case "branch-1":
+			if got := q.Get("repoDir"); got != "/repo with spaces" {
+				t.Errorf("unexpected repoDir query param: %q", got)
+			}
+			if got := q.Get("maxBytes"); got != "4096" {
+				t.Errorf("unexpected maxBytes query param: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(client.DiffResponse{
+				BranchID:       "branch-1",
+				Revision:       "r1",
+				Base:           "base-sha",
+				DiffDigest:     "diff-sha",
+				ProposalDigest: "prop-sha",
+				TotalFiles:     1,
+				TotalAdditions: 2,
+				TotalDeletions: 1,
+				Files: []client.FileDiffView{
+					{
+						Path:      "src/main.go",
+						Op:        "modify",
+						SHA256:    "file-sha",
+						OldSize:   10,
+						NewSize:   20,
+						Additions: 2,
+						Deletions: 1,
+						Unified:   "--- a/src/main.go\n+++ b/src/main.go\n@@ -1 +1 @@\n-old\n+new\n",
+					},
+				},
+			})
+		case "branch-nomax":
+			if q.Has("maxBytes") {
+				t.Errorf("expected maxBytes to be omitted when <= 0, got %q", q.Get("maxBytes"))
+			}
+			if q.Has("repoDir") {
+				t.Errorf("expected repoDir to be omitted when empty, got %q", q.Get("repoDir"))
+			}
+			_ = json.NewEncoder(w).Encode(client.DiffResponse{BranchID: "branch-nomax"})
+		case "unknown":
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown candidate"})
+		case "drifted":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "base drift or diff_digest mismatch"})
+		case "forbidden":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "forbidden"})
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid branch"})
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Empty / whitespace branch fails closed client-side without hitting server.
+	if _, err := cli.Diff(ctx, "/repo", "   ", 0); err == nil {
+		t.Fatal("expected error for empty branch")
+	}
+	if hitCount != 0 {
+		t.Fatalf("expected 0 server hits for empty branch, got %d", hitCount)
+	}
+
+	// Valid diff with repoDir and maxBytes.
+	diff, err := cli.Diff(ctx, "/repo with spaces", "branch-1", 4096)
+	if err != nil {
+		t.Fatalf("Diff branch-1: %v", err)
+	}
+	if diff.BranchID != "branch-1" || diff.DiffDigest != "diff-sha" || len(diff.Files) != 1 || diff.Files[0].Op != "modify" {
+		t.Fatalf("unexpected DiffResponse: %+v", diff)
+	}
+
+	// Valid diff without repoDir or maxBytes.
+	if _, err := cli.Diff(ctx, "", "branch-nomax", 0); err != nil {
+		t.Fatalf("Diff branch-nomax: %v", err)
+	}
+
+	// Structured *APIError status codes preserved (400, 403, 404, 409).
+	for _, tc := range []struct {
+		branch string
+		want   int
+	}{
+		{"bad", http.StatusBadRequest},
+		{"forbidden", http.StatusForbidden},
+		{"unknown", http.StatusNotFound},
+		{"drifted", http.StatusConflict},
+	} {
+		_, err := cli.Diff(ctx, "/repo", tc.branch, 0)
+		var apiErr *client.APIError
+		if !errors.As(err, &apiErr) || apiErr.StatusCode != tc.want {
+			t.Fatalf("branch %q: expected APIError %d, got %v", tc.branch, tc.want, err)
+		}
+	}
+}

@@ -230,6 +230,35 @@ type DiscardResponse struct {
 	BranchID string `json:"branch_id"`
 }
 
+// FileDiffView represents a single file's digest-verified diff returned by GET /v2/diff.
+type FileDiffView struct {
+	Path      string `json:"path"`
+	Op        string `json:"op"`
+	SHA256    string `json:"sha256"`
+	OldSize   int64  `json:"old_size"`
+	NewSize   int64  `json:"new_size"`
+	Additions int    `json:"additions"`
+	Deletions int    `json:"deletions"`
+	Binary    bool   `json:"binary"`
+	Truncated bool   `json:"truncated"`
+	Note      string `json:"note"`
+	Unified   string `json:"unified"`
+}
+
+// DiffResponse mirrors GET /v2/diff from boled.
+type DiffResponse struct {
+	BranchID       string         `json:"branch_id"`
+	Revision       string         `json:"revision"`
+	Base           string         `json:"base"`
+	DiffDigest     string         `json:"diff_digest"`
+	ProposalDigest string         `json:"proposal_digest"`
+	TotalFiles     int            `json:"total_files"`
+	TotalAdditions int            `json:"total_additions"`
+	TotalDeletions int            `json:"total_deletions"`
+	Truncated      bool           `json:"truncated"`
+	Files          []FileDiffView `json:"files"`
+}
+
 // APIError represents an HTTP error response from boled.
 type APIError struct {
 	StatusCode int
