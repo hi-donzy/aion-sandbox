@@ -54,6 +54,38 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(client.EnrollRingResponse{Enrolled: id})
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/pending":
 			_ = json.NewEncoder(w).Encode(client.PendingResponse{Revision: "r1", Base: "base-0"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/diff":
+			q := r.URL.Query()
+			switch q.Get("branch") {
+			case "b1":
+				if q.Get("repoDir") != "/r" || q.Get("maxBytes") != "2048" {
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected query params"})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(client.DiffResponse{
+					BranchID:       "b1",
+					Revision:       "r1",
+					Base:           "base-0",
+					DiffDigest:     "dd-1",
+					ProposalDigest: "prop-1",
+					TotalFiles:     1,
+					TotalAdditions: 3,
+					TotalDeletions: 1,
+					Files: []client.FileDiffView{
+						{Path: "main.go", Op: "modify", Additions: 3, Deletions: 1, Unified: "@@ -1 +1 @@\n-a\n+b\n"},
+					},
+				})
+			case "missing":
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown candidate"})
+			case "drifted":
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "base drift"})
+			default:
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid branch"})
+			}
 		case r.Method == http.MethodGet && r.URL.Path == "/v2/log":
 			_ = json.NewEncoder(w).Encode([]client.LogEntry{{Seq: 1, Kind: "GOAL", Summary: "started"}})
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/collapse":
@@ -166,6 +198,63 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 	h.ServeHTTP(discRec, discReq)
 	if discRec.Code != http.StatusOK {
 		t.Fatalf("POST /api/discard=%d body=%s", discRec.Code, discRec.Body.String())
+	}
+
+	// 6. GET /api/diff: success, missing branch (400), invalid maxBytes (400), 404/409 propagation, non-loopback Host (403).
+	diffOKReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/diff?repoDir=/r&branch=b1&maxBytes=2048", nil)
+	diffOKRec := httptest.NewRecorder()
+	h.ServeHTTP(diffOKRec, diffOKReq)
+	if diffOKRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/diff=%d body=%s", diffOKRec.Code, diffOKRec.Body.String())
+	}
+	if strings.Contains(diffOKRec.Body.String(), "super-secret-bole-token") {
+		t.Fatal("BOLE_TOKEN leaked in /api/diff response")
+	}
+	var diffOut client.DiffResponse
+	if err := json.Unmarshal(diffOKRec.Body.Bytes(), &diffOut); err != nil {
+		t.Fatalf("decode /api/diff: %v", err)
+	}
+	if diffOut.DiffDigest != "dd-1" || len(diffOut.Files) != 1 {
+		t.Fatalf("unexpected /api/diff payload: %+v", diffOut)
+	}
+
+	for _, tc := range []struct {
+		url  string
+		host string
+		want int
+	}{
+		{"http://127.0.0.1:49990/api/diff?repoDir=/r", "", http.StatusBadRequest},
+		{"http://127.0.0.1:49990/api/diff?repoDir=/r&branch=b1&maxBytes=-5", "", http.StatusBadRequest},
+		{"http://127.0.0.1:49990/api/diff?repoDir=/r&branch=missing", "", http.StatusNotFound},
+		{"http://127.0.0.1:49990/api/diff?repoDir=/r&branch=drifted", "", http.StatusConflict},
+		{"http://evil.example:49990/api/diff?branch=b1", "evil.example:49990", http.StatusForbidden},
+	} {
+		r := httptest.NewRequest(http.MethodGet, tc.url, nil)
+		if tc.host != "" {
+			r.Host = tc.host
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != tc.want {
+			t.Fatalf("GET %s: expected %d, got %d (body=%s)", tc.url, tc.want, w.Code, w.Body.String())
+		}
+	}
+
+	// 7. Embedded UI asset sanity: Day 2 diff review hooks present, zero innerHTML.
+	appReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/app.js", nil)
+	appRec := httptest.NewRecorder()
+	h.ServeHTTP(appRec, appReq)
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js status=%d", appRec.Code)
+	}
+	appJS := appRec.Body.String()
+	if strings.Contains(appJS, "innerHTML") {
+		t.Fatal("app.js must not use innerHTML")
+	}
+	for _, want := range []string{"/api/diff", "DIGEST VERIFIED", "DIGEST MISMATCH", "Discard (Record Scar)"} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("embedded app.js missing %q", want)
+		}
 	}
 }
 

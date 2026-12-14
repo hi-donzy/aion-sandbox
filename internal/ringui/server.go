@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -76,6 +77,7 @@ func NewServer(cli *client.Client, listenAddr string) (*Server, error) {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/rings", s.handleRings)
 	mux.HandleFunc("/api/pending", s.handlePending)
+	mux.HandleFunc("/api/diff", s.handleDiff)
 	mux.HandleFunc("/api/log", s.handleLog)
 	mux.HandleFunc("/api/collapse", s.handleCollapse)
 	mux.HandleFunc("/api/discard", s.handleDiscard)
@@ -238,6 +240,35 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	}
 	repoDir := r.URL.Query().Get("repoDir")
 	res, err := s.client.Pending(r.Context(), repoDir)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	q := r.URL.Query()
+	repoDir := q.Get("repoDir")
+	branch := strings.TrimSpace(q.Get("branch"))
+	if branch == "" {
+		writeJSONError(w, http.StatusBadRequest, "branch is required")
+		return
+	}
+	var maxBytes int
+	if rawMax := strings.TrimSpace(q.Get("maxBytes")); rawMax != "" {
+		n, err := strconv.Atoi(rawMax)
+		if err != nil || n < 0 {
+			writeJSONError(w, http.StatusBadRequest, "maxBytes must be a non-negative integer")
+			return
+		}
+		maxBytes = n
+	}
+	res, err := s.client.Diff(r.Context(), repoDir, branch, maxBytes)
 	if err != nil {
 		writeProxyError(w, err)
 		return

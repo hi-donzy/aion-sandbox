@@ -57,9 +57,32 @@ async function apiFetch(path, opts = {}) {
     }
   }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    const err = new Error(data?.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
   }
   return data;
+}
+
+function shortHex(val, n = 12) {
+  const s = String(val || "");
+  return s.length > n ? `${s.slice(0, n)}...` : s || "--";
+}
+
+function makeBadge(text, kind = "") {
+  const el = document.createElement("span");
+  el.className = kind ? `badge ${kind}` : "badge";
+  el.textContent = text;
+  return el;
+}
+
+function diffQuery(branchId) {
+  const params = new URLSearchParams();
+  if (state.repoDir) {
+    params.set("repoDir", state.repoDir);
+  }
+  params.set("branch", branchId);
+  return `/api/diff?${params.toString()}`;
 }
 
 function repoQuery() {
@@ -104,6 +127,163 @@ async function loadStatus() {
   }
 }
 
+function renderDiffFiles(diff, container) {
+  container.replaceChildren();
+
+  if (diff.truncated) {
+    const truncNotice = document.createElement("div");
+    truncNotice.className = "diff-note";
+    truncNotice.textContent = "Diff output was truncated by maxBytes.";
+    container.appendChild(truncNotice);
+  }
+
+  const files = Array.isArray(diff.files) ? diff.files : [];
+  if (files.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "muted mono";
+    empty.textContent = "No file diffs returned.";
+    container.appendChild(empty);
+    return;
+  }
+
+  for (const f of files) {
+    const fileCard = document.createElement("div");
+    fileCard.className = "diff-file-card";
+
+    const fHead = document.createElement("div");
+    fHead.className = "diff-file-head";
+
+    const left = document.createElement("div");
+    left.className = "diff-file-left";
+
+    const op = String(f.op || "modify").toUpperCase();
+    const opBadge = document.createElement("span");
+    const opKind = op === "ADD" ? "add" : op === "DELETE" ? "delete" : "modify";
+    opBadge.className = `op-badge ${opKind}`;
+    opBadge.textContent = op;
+
+    const pathEl = document.createElement("span");
+    pathEl.textContent = f.path || "(unknown)";
+
+    left.append(opBadge, pathEl);
+
+    const right = document.createElement("div");
+    right.className = "diff-file-right";
+
+    const sizeEl = document.createElement("span");
+    sizeEl.className = "muted";
+    sizeEl.textContent = `${f.old_size ?? 0} -> ${f.new_size ?? 0} B`;
+
+    const statEl = document.createElement("span");
+    statEl.textContent = `+${f.additions ?? 0} / -${f.deletions ?? 0}`;
+
+    right.append(sizeEl, statEl);
+    if (f.binary) {
+      right.appendChild(makeBadge("BINARY", "warn"));
+    }
+    if (f.truncated) {
+      right.appendChild(makeBadge("TRUNCATED", "warn"));
+    }
+
+    fHead.append(left, right);
+    fileCard.appendChild(fHead);
+
+    if (f.note) {
+      const noteEl = document.createElement("div");
+      noteEl.className = "diff-note";
+      noteEl.textContent = f.note;
+      fileCard.appendChild(noteEl);
+    }
+
+    if (f.unified) {
+      const linesWrap = document.createElement("div");
+      linesWrap.className = "diff-lines";
+      const lines = String(f.unified).split("\n");
+      if (lines.length > 0 && lines[lines.length - 1] === "") {
+        lines.pop();
+      }
+      for (const line of lines) {
+        const lineEl = document.createElement("div");
+        lineEl.className = "diff-line";
+        if (
+          line.startsWith("+++") ||
+          line.startsWith("---") ||
+          line.startsWith("diff ") ||
+          line.startsWith("index ")
+        ) {
+          lineEl.classList.add("diff-meta");
+        } else if (line.startsWith("@@")) {
+          lineEl.classList.add("diff-hunk");
+        } else if (line.startsWith("+")) {
+          lineEl.classList.add("diff-add");
+        } else if (line.startsWith("-")) {
+          lineEl.classList.add("diff-del");
+        }
+        lineEl.textContent = line;
+        linesWrap.appendChild(lineEl);
+      }
+      fileCard.appendChild(linesWrap);
+    }
+
+    container.appendChild(fileCard);
+  }
+}
+
+async function loadCandidateDiff(cand, refs) {
+  const proof = cand.proof || {};
+  refs.diffBadge.className = "badge";
+  refs.diffBadge.textContent = "Verifying diff...";
+  refs.diffAlert.className = "diff-alert hidden";
+  refs.diffAlert.textContent = "";
+  refs.diffToggleBtn.disabled = true;
+
+  try {
+    const diff = await apiFetch(diffQuery(cand.branch_id));
+    const verified =
+      Boolean(proof.diff_digest) &&
+      diff.diff_digest === proof.diff_digest &&
+      diff.base === proof.base &&
+      diff.proposal_digest === proof.proposal_digest;
+
+    refs.loaded = true;
+    refs.visible = true;
+    refs.diffFiles.className = "diff-files";
+    refs.diffToggleBtn.textContent = "Hide Diff";
+    renderDiffFiles(diff, refs.diffFiles);
+
+    if (verified) {
+      refs.diffBlocked = false;
+      refs.collapseBtn.disabled = false;
+      refs.diffBadge.className = "badge ok";
+      refs.diffBadge.textContent = `DIGEST VERIFIED · ${shortHex(diff.diff_digest, 10)} · +${diff.total_additions ?? 0} / -${diff.total_deletions ?? 0}`;
+    } else {
+      refs.diffBlocked = true;
+      refs.collapseBtn.disabled = true;
+      refs.diffBadge.className = "badge err";
+      refs.diffBadge.textContent = "DIGEST MISMATCH";
+      refs.diffAlert.className = "diff-alert";
+      refs.diffAlert.textContent =
+        `DIGEST MISMATCH / BASE DRIFT: /v2/diff (${shortHex(diff.diff_digest, 10)}, base ${shortHex(diff.base, 10)}) ` +
+        `does not match Judge proof (${shortHex(proof.diff_digest, 10)}, base ${shortHex(proof.base, 10)}). Sign & Collapse disabled.`;
+    }
+  } catch (err) {
+    refs.loaded = false;
+    refs.diffBlocked = true;
+    refs.collapseBtn.disabled = true;
+    refs.diffBadge.className = "badge err";
+    refs.diffBadge.textContent =
+      err.status === 409 ? "BASE DRIFT / 409" : "DIFF ERROR";
+    refs.diffAlert.className = "diff-alert";
+    refs.diffAlert.textContent =
+      err.status === 409
+        ? `DIGEST MISMATCH / BASE DRIFT (409): ${err.message}. Sign & Collapse disabled.`
+        : `Failed to verify diff: ${err.message}. Sign & Collapse disabled.`;
+    refs.diffToggleBtn.textContent = "Retry Diff";
+  } finally {
+    refs.diffToggleBtn.disabled = false;
+  }
+}
+
 function renderPending(data) {
   els.pendingRev.textContent = `rev ${data.revision || "--"} · base ${data.base || "--"}`;
   els.pendingList.replaceChildren();
@@ -117,9 +297,11 @@ function renderPending(data) {
     return;
   }
 
-  for (const cand of candidates) {
+  candidates.forEach((cand, idx) => {
     const proof = cand.proof || {};
     const brief = proof.brief || {};
+    const taintLevel = Number(brief.taint_level ?? 0);
+    const residualCount = Number(brief.residual_count ?? 0);
 
     const card = document.createElement("div");
     card.className = "proposal";
@@ -127,39 +309,38 @@ function renderPending(data) {
     const head = document.createElement("div");
     head.className = "proposal-head";
 
+    const titleBlock = document.createElement("div");
+    titleBlock.className = "proposal-title-block";
+
     const title = document.createElement("div");
     title.className = "mono";
-    title.textContent = `branch=${cand.branch_id}  goal=${cand.goal_id}`;
+    title.textContent = `branch=${cand.branch_id}  goal=${cand.goal_id}  rule=${brief.rule_id || "--"}`;
 
-    const actions = document.createElement("div");
-    actions.className = "proposal-actions";
+    const badgeRow = document.createElement("div");
+    badgeRow.className = "badge-row";
 
-    const collapseBtn = document.createElement("button");
-    collapseBtn.className = "btn btn-primary";
-    collapseBtn.type = "button";
-    collapseBtn.textContent = "Sign & Collapse";
-    collapseBtn.addEventListener("click", () => handleCollapse(cand, collapseBtn));
+    const taintBadge = makeBadge(
+      taintLevel === 0 ? "CLEAN (0)" : `TAINTED (${taintLevel})`,
+      taintLevel === 0 ? "ok" : taintLevel === 1 ? "warn" : "err"
+    );
+    const residualBadge = makeBadge(
+      `RESIDUALS: ${residualCount}`,
+      residualCount === 0 ? "ok" : "err"
+    );
+    const policyBadge = makeBadge(brief.policy_version || "policy-v3.1");
+    badgeRow.append(taintBadge, residualBadge, policyBadge);
 
-    const discardBtn = document.createElement("button");
-    discardBtn.className = "btn btn-danger";
-    discardBtn.type = "button";
-    discardBtn.textContent = "Discard";
-    discardBtn.addEventListener("click", () => handleDiscard(cand, discardBtn));
-
-    actions.append(collapseBtn, discardBtn);
-    head.append(title, actions);
+    titleBlock.append(title, badgeRow);
+    head.appendChild(titleBlock);
 
     const meta = document.createElement("dl");
     meta.className = "kv";
-    const drafts = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
     const rows = [
-      ["Base", brief.base || proof.base || "--"],
-      ["Policy Version", brief.policy_version || "policy-v3.1"],
-      ["Files Changed", (brief.files_changed || []).join(", ") || "none"],
-      ["Outbox Previews", drafts.length > 0 ? drafts.join(" | ") : "0 (none)"],
-      ["Rule ID", brief.rule_id || "--"],
-      ["Taint / Residuals", `taint=${brief.taint_level ?? 0} · residuals=${brief.residual_count ?? 0}`],
+      ["Revision", proof.revision || brief.revision || data.revision || "--"],
+      ["Base", proof.base || brief.base || "--"],
       ["Summary Digest", brief.summary_digest || "--"],
+      ["Proposal Digest", proof.proposal_digest || "--"],
+      ["Files Changed", (brief.files_changed || []).join(", ") || "none"],
     ];
     for (const [k, v] of rows) {
       const dt = document.createElement("dt");
@@ -170,17 +351,126 @@ function renderPending(data) {
       meta.append(dt, dd);
     }
 
-    card.append(head, meta);
+    const drafts = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
+    const outboxBox = document.createElement("div");
+    if (drafts.length > 0) {
+      outboxBox.className = "outbox-box alert";
+      const outboxTitle = document.createElement("div");
+      outboxTitle.className = "outbox-title";
+      outboxTitle.textContent = `OUTBOX DRAFT PREVIEWS (POINT-A SIDE EFFECTS): ${drafts.length}`;
+      const list = document.createElement("ul");
+      list.className = "outbox-list";
+      for (const d of drafts) {
+        const li = document.createElement("li");
+        li.textContent = d;
+        list.appendChild(li);
+      }
+      outboxBox.append(outboxTitle, list);
+    } else {
+      outboxBox.className = "outbox-box muted mono";
+      outboxBox.textContent = "Outbox draft_previews: 0 (no Point-A side effects)";
+    }
+
+    const diffSection = document.createElement("div");
+    diffSection.className = "diff-section";
+
+    const diffBar = document.createElement("div");
+    diffBar.className = "diff-bar";
+
+    const diffBadge = makeBadge("Diff not loaded");
+    const diffToggleBtn = document.createElement("button");
+    diffToggleBtn.className = "btn btn-secondary";
+    diffToggleBtn.type = "button";
+    diffToggleBtn.textContent = "Load Diff";
+
+    diffBar.append(diffBadge, diffToggleBtn);
+
+    const diffAlert = document.createElement("div");
+    diffAlert.className = "diff-alert hidden";
+
+    const diffFiles = document.createElement("div");
+    diffFiles.className = "diff-files hidden";
+
+    diffSection.append(diffBar, diffAlert, diffFiles);
+
+    const footer = document.createElement("div");
+    footer.className = "proposal-footer";
+
+    const reasonInput = document.createElement("input");
+    reasonInput.type = "text";
+    reasonInput.className = "discard-reason";
+    reasonInput.placeholder = "Optional discard reason...";
+    reasonInput.setAttribute("aria-label", `Discard reason for ${cand.branch_id}`);
+
+    const actions = document.createElement("div");
+    actions.className = "proposal-actions";
+
+    const collapseBtn = document.createElement("button");
+    collapseBtn.className = "btn btn-primary";
+    collapseBtn.type = "button";
+    collapseBtn.textContent = "Sign & Collapse";
+
+    const discardBtn = document.createElement("button");
+    discardBtn.className = "btn btn-danger";
+    discardBtn.type = "button";
+    discardBtn.textContent = "Discard (Record Scar)";
+
+    const refs = {
+      loaded: false,
+      visible: false,
+      diffBlocked: false,
+      diffBadge,
+      diffToggleBtn,
+      diffAlert,
+      diffFiles,
+      collapseBtn,
+    };
+
+    diffToggleBtn.addEventListener("click", () => {
+      if (!refs.loaded) {
+        loadCandidateDiff(cand, refs);
+        return;
+      }
+      refs.visible = !refs.visible;
+      refs.diffFiles.className = refs.visible ? "diff-files" : "diff-files hidden";
+      refs.diffToggleBtn.textContent = refs.visible ? "Hide Diff" : "Show Diff";
+    });
+
+    collapseBtn.addEventListener("click", () => {
+      if (refs.diffBlocked) {
+        return;
+      }
+      handleCollapse(cand, collapseBtn);
+    });
+
+    discardBtn.addEventListener("click", () =>
+      handleDiscard(cand, discardBtn, reasonInput.value.trim())
+    );
+
+    actions.append(collapseBtn, discardBtn);
+    footer.append(reasonInput, actions);
+
+    card.append(head, meta, outboxBox, diffSection);
 
     if (proof.probe_output) {
+      const details = document.createElement("details");
+      details.className = "probe-details";
+      const summary = document.createElement("summary");
+      summary.textContent = "Clean-Room Judge probe_output";
       const pre = document.createElement("pre");
       pre.className = "probe-output";
       pre.textContent = proof.probe_output;
-      card.appendChild(pre);
+      details.append(summary, pre);
+      card.appendChild(details);
     }
 
+    card.appendChild(footer);
     els.pendingList.appendChild(card);
-  }
+
+    if (idx === 0) {
+      loadCandidateDiff(cand, refs);
+    }
+  });
 }
 
 async function loadPending() {
@@ -303,11 +593,7 @@ async function handleCollapse(cand, btn) {
   }
 }
 
-async function handleDiscard(cand, btn) {
-  const reason = window.prompt(`Reason for discarding branch ${cand.branch_id}:`, "operator rejected");
-  if (reason === null) {
-    return;
-  }
+async function handleDiscard(cand, btn, reason) {
   btn.disabled = true;
   try {
     await apiFetch("/api/discard", {
