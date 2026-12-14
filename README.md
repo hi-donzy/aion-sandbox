@@ -39,6 +39,12 @@ Run a sandboxed command with clean-room Judge verification:
 aion-sandbox run --repo /path/to/repo --rule "go test ./..." -- sh -c "echo ok > out.txt"
 ```
 
+Inspect a digest-verified unified diff for a pending branch:
+
+```bash
+aion-sandbox diff --repo /path/to/repo --branch branch-1 [--max-bytes 65536] [--json]
+```
+
 Start the local Secure Context Ring UI (`127.0.0.1` only):
 
 ```bash

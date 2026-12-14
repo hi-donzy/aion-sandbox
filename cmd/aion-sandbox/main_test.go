@@ -236,3 +236,123 @@ func TestCLIRunRingSelectionAndCommandQuoting(t *testing.T) {
 		t.Fatalf("expected exit 1 with --ring-id hint, got code=%d stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestCLIDiff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/diff" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		switch q.Get("branch") {
+		case "branch-1":
+			if q.Get("repoDir") != "/repo" {
+				t.Errorf("expected repoDir=/repo, got %q", q.Get("repoDir"))
+			}
+			if q.Get("maxBytes") != "8192" {
+				t.Errorf("expected maxBytes=8192, got %q", q.Get("maxBytes"))
+			}
+			_ = json.NewEncoder(w).Encode(client.DiffResponse{
+				BranchID:       "branch-1",
+				Revision:       "r3",
+				Base:           "base-abc",
+				DiffDigest:     "dd-123",
+				ProposalDigest: "prop-456",
+				TotalFiles:     2,
+				TotalAdditions: 5,
+				TotalDeletions: 2,
+				Truncated:      true,
+				Files: []client.FileDiffView{
+					{
+						Path:      "src/main.go",
+						Op:        "modify",
+						OldSize:   100,
+						NewSize:   120,
+						Additions: 5,
+						Deletions: 2,
+						Unified:   "--- a/src/main.go\n+++ b/src/main.go\n@@ -1,2 +1,5 @@\n+line\n",
+					},
+					{
+						Path:      "assets/logo.png",
+						Op:        "add",
+						NewSize:   512,
+						Binary:    true,
+						Truncated: true,
+						Note:      "binary asset omitted",
+					},
+				},
+			})
+		case "conflict":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "base drift"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown candidate"})
+		}
+	}))
+	defer srv.Close()
+
+	getenv := func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return srv.URL
+		}
+		return ""
+	}
+
+	// 1. Human output.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"diff", "--repo", "/repo", "--branch", "branch-1", "--max-bytes", "8192"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	got := out.String()
+	for _, want := range []string{
+		"branch:      branch-1",
+		"revision:    r3",
+		"base:        base-abc",
+		"diff_digest: dd-123",
+		"files:       2 (+5 / -2)",
+		"truncated:   true",
+		"=== [MODIFY] src/main.go (100 -> 120 bytes, +5/-2) ===",
+		"+line",
+		"=== [ADD] assets/logo.png (0 -> 512 bytes, +0/-0) ===",
+		"[binary file]",
+		"[file diff truncated]",
+		"note: binary asset omitted",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("diff output missing %q:\n%s", want, got)
+		}
+	}
+
+	// 2. JSON output.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"diff", "--repo", "/repo", "--branch", "branch-1", "--max-bytes", "8192", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("expected exit 0 for --json, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var parsed client.DiffResponse
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid --json output: %v\n%s", err, out.String())
+	}
+	if parsed.DiffDigest != "dd-123" || len(parsed.Files) != 2 {
+		t.Fatalf("unexpected parsed diff JSON: %+v", parsed)
+	}
+
+	// 3. Missing --branch returns exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"diff", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for missing --branch, got %d", code)
+	}
+
+	// 4. Server 409 conflict returns exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"diff", "--repo", "/repo", "--branch", "conflict"}, getenv, &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "409") {
+		t.Fatalf("expected exit 1 with 409 error, got code=%d stderr=%q", code, errBuf.String())
+	}
+}

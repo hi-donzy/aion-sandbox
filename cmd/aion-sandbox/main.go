@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -92,6 +93,8 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runStatus(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "run":
 		return runEvolve(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "diff":
+		return runDiff(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "ring":
 		return runRing(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "help", "-h", "--help":
@@ -110,6 +113,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  status    Verify pinned TLS 1.3 connectivity and print boled status")
 	fmt.Fprintln(w, "  run       Execute a zero-credential sandboxed run via /v2/evolve")
+	fmt.Fprintln(w, "  diff      Fetch digest-verified unified diff for a pending branch")
 	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
 	fmt.Fprintln(w, "  version   Print version information")
 }
@@ -270,6 +274,95 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		fmt.Fprintf(stderr, "box_output:\n%s\n", strings.TrimSpace(resp.Output))
 	}
 	return 1
+}
+
+func runDiff(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir  string
+		branch   string
+		maxBytes int
+		jsonOut  bool
+	)
+	fs := flag.NewFlagSet("diff", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&branch, "branch", "", "pending candidate branch ID")
+	fs.IntVar(&maxBytes, "max-bytes", 0, "optional max diff bytes to return")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if strings.TrimSpace(branch) == "" {
+		fmt.Fprintln(stderr, "error: --branch is required")
+		return 2
+	}
+	if maxBytes < 0 {
+		fmt.Fprintln(stderr, "error: --max-bytes must be >= 0")
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	diffCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resp, err := cli.Diff(diffCtx, repoDir, branch, maxBytes)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: diff failed: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "branch:      %s\n", resp.BranchID)
+	fmt.Fprintf(stdout, "revision:    %s\n", resp.Revision)
+	fmt.Fprintf(stdout, "base:        %s\n", resp.Base)
+	fmt.Fprintf(stdout, "diff_digest: %s\n", resp.DiffDigest)
+	fmt.Fprintf(stdout, "files:       %d (+%d / -%d)\n", resp.TotalFiles, resp.TotalAdditions, resp.TotalDeletions)
+	if resp.Truncated {
+		fmt.Fprintln(stdout, "truncated:   true (diff output truncated to max-bytes)")
+	}
+
+	for _, f := range resp.Files {
+		op := strings.ToUpper(strings.TrimSpace(f.Op))
+		if op == "" {
+			op = "MODIFY"
+		}
+		fmt.Fprintf(stdout, "\n=== [%s] %s (%d -> %d bytes, +%d/-%d) ===\n", op, f.Path, f.OldSize, f.NewSize, f.Additions, f.Deletions)
+		if f.Binary {
+			fmt.Fprintln(stdout, "[binary file]")
+		}
+		if f.Truncated {
+			fmt.Fprintln(stdout, "[file diff truncated]")
+		}
+		if strings.TrimSpace(f.Note) != "" {
+			fmt.Fprintf(stdout, "note: %s\n", strings.TrimSpace(f.Note))
+		}
+		if strings.TrimSpace(f.Unified) != "" {
+			fmt.Fprint(stdout, f.Unified)
+			if !strings.HasSuffix(f.Unified, "\n") {
+				fmt.Fprintln(stdout)
+			}
+		}
+	}
+	return 0
 }
 
 func runRing(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
