@@ -1,0 +1,300 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/hi-donzy/aion-sandbox/internal/client"
+	"github.com/hi-donzy/aion-sandbox/internal/ringui"
+)
+
+const version = "0.1.0-dev"
+
+type sharedFlags struct {
+	remote    string
+	caCert    string
+	token     string
+	tokenFile string
+}
+
+func bindSharedFlags(fs *flag.FlagSet, s *sharedFlags, getenv func(string) string) {
+	if s.remote == "" {
+		s.remote = getenv("BOLE_REMOTE")
+	}
+	if s.caCert == "" {
+		s.caCert = getenv("BOLE_CA_CERT")
+	}
+	if s.token == "" {
+		s.token = getenv("BOLE_TOKEN")
+	}
+	if s.tokenFile == "" {
+		s.tokenFile = getenv("BOLE_TOKEN_FILE")
+	}
+	fs.StringVar(&s.remote, "remote", s.remote, "boled remote URL (env: BOLE_REMOTE)")
+	fs.StringVar(&s.caCert, "ca-cert", s.caCert, "pinned CA certificate PEM path (env: BOLE_CA_CERT)")
+	fs.StringVar(&s.token, "token", s.token, "bearer token (env: BOLE_TOKEN)")
+	fs.StringVar(&s.tokenFile, "token-file", s.tokenFile, "path to bearer token file (env: BOLE_TOKEN_FILE)")
+}
+
+func (s sharedFlags) newClient(timeout time.Duration) (*client.Client, error) {
+	return client.New(client.Config{
+		RemoteURL:  s.remote,
+		CACertPath: s.caCert,
+		Token:      s.token,
+		TokenFile:  s.tokenFile,
+		Timeout:    timeout,
+	})
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(runCLI(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+}
+
+func runCLI(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	var shared sharedFlags
+	rootFS := flag.NewFlagSet("aion-sandbox", flag.ContinueOnError)
+	rootFS.SetOutput(stderr)
+	bindSharedFlags(rootFS, &shared, getenv)
+	rootFS.Usage = func() {
+		printUsage(stderr)
+	}
+	if err := rootFS.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	rest := rootFS.Args()
+	if len(rest) == 0 {
+		printUsage(stderr)
+		return 2
+	}
+
+	sub := rest[0]
+	subArgs := rest[1:]
+
+	switch sub {
+	case "version":
+		fmt.Fprintf(stdout, "aion-sandbox %s\n", version)
+		return 0
+	case "status":
+		return runStatus(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "run":
+		return runEvolve(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "ring":
+		return runRing(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return 0
+	default:
+		fmt.Fprintf(stderr, "unknown subcommand %q\n\n", sub)
+		printUsage(stderr)
+		return 2
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: aion-sandbox <subcommand> [flags]")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Subcommands:")
+	fmt.Fprintln(w, "  status    Verify pinned TLS 1.3 connectivity and print boled status")
+	fmt.Fprintln(w, "  run       Execute a zero-credential sandboxed run via /v2/evolve")
+	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
+	fmt.Fprintln(w, "  version   Print version information")
+}
+
+func runStatus(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	health, err := cli.Health(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: health check failed: %v\n", err)
+		return 1
+	}
+	arch, err := cli.Architecture(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: architecture query failed: %v\n", err)
+		return 1
+	}
+	rings, err := cli.ListRings(ctx)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: list rings failed: %v\n", err)
+		return 1
+	}
+
+	fmt.Fprintf(stdout, "remote:       %s\n", cli.BaseURL())
+	fmt.Fprintf(stdout, "status:       %s (auth_required=%v)\n", health.Status, health.AuthRequired)
+	fmt.Fprintf(stdout, "kernel:       %s / %s %s\n", arch.OS, arch.Kernel, arch.Version)
+	fmt.Fprintf(stdout, "judge_mode:   %s (judge_id=%s)\n", arch.JudgeMode, arch.JudgeID)
+	fmt.Fprintf(stdout, "base_state:   %s (log_entries=%d)\n", arch.BaseState, arch.LogEntries)
+	fmt.Fprintf(stdout, "rings:        %d enrolled\n", len(rings))
+	for _, r := range rings {
+		fmt.Fprintf(stdout, "  - %s (%s) pub=%s\n", r.RingID, r.DeviceLabel, r.PublicKeyHex)
+	}
+	return 0
+}
+
+func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir   string
+		ruleCmd   string
+		branchID  string
+		imageName string
+		objective string
+		timeout   time.Duration
+	)
+	fs := flag.NewFlagSet("run", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&ruleCmd, "rule", "", "clean-room Judge verification command")
+	fs.StringVar(&branchID, "branch", "", "optional candidate branch ID")
+	fs.StringVar(&imageName, "image", "", "optional sandbox image name")
+	fs.StringVar(&objective, "objective", "", "optional goal objective description")
+	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "wall-clock timeout for sandboxed run")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cmdArgs := fs.Args()
+	agentCmd := strings.TrimSpace(strings.Join(cmdArgs, " "))
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(ruleCmd) == "" || agentCmd == "" {
+		fmt.Fprintln(stderr, "error: --repo, --rule, and -- <agent-cmd...> are required")
+		return 2
+	}
+
+	cli, err := shared.newClient(timeout + 15*time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	quota := client.DefaultQuota()
+	quota.MaxWallTime = timeout
+
+	if objective == "" {
+		objective = "aion-sandbox CLI run"
+	}
+
+	req := client.EvolveRequest{
+		RepoDir:   repoDir,
+		BranchID:  branchID,
+		ImageName: imageName,
+		Command:   agentCmd,
+		Goal: client.Goal{
+			Objective: objective,
+			Rules: client.RuleSuite{
+				ID:      "cli-rule",
+				Command: ruleCmd,
+			},
+			Quota:        quota,
+			IssuedByRing: "cli",
+			IssuedAt:     time.Now().UTC(),
+		},
+	}
+
+	resp, err := cli.Evolve(runCtx, req)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: evolve failed: %v\n", err)
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Output) != "" {
+			fmt.Fprintf(stderr, "output:\n%s\n", strings.TrimSpace(apiErr.Output))
+		}
+		return 1
+	}
+
+	if resp.Status == "verified" && resp.Proof != nil {
+		p := resp.Proof
+		fmt.Fprintf(stdout, "status:          %s\n", resp.Status)
+		fmt.Fprintf(stdout, "branch:          %s\n", resp.BranchID)
+		fmt.Fprintf(stdout, "base:            %s\n", p.Base)
+		fmt.Fprintf(stdout, "proposal_digest: %s\n", p.ProposalDigest)
+		fmt.Fprintf(stdout, "files_changed:   %s\n", strings.Join(p.Brief.FilesChanged, ", "))
+		fmt.Fprintf(stdout, "taint_level:     %d\n", p.Brief.TaintLevel)
+		if strings.TrimSpace(p.ProbeOutput) != "" {
+			fmt.Fprintf(stdout, "probe_output:\n%s\n", strings.TrimSpace(p.ProbeOutput))
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stderr, "status:          %s (branch=%s)\n", resp.Status, resp.BranchID)
+	if resp.Scar != nil {
+		fmt.Fprintf(stderr, "scar_reason:     %s\n", resp.Scar.Reason)
+		fmt.Fprintf(stderr, "scar_diff:       %s\n", resp.Scar.DiffDigest)
+		if strings.TrimSpace(resp.Scar.Output) != "" {
+			fmt.Fprintf(stderr, "scar_output:\n%s\n", strings.TrimSpace(resp.Scar.Output))
+		}
+	} else if resp.Error != "" {
+		fmt.Fprintf(stderr, "rejection:       %s\n", resp.Error)
+	}
+	if strings.TrimSpace(resp.Output) != "" {
+		fmt.Fprintf(stderr, "box_output:\n%s\n", strings.TrimSpace(resp.Output))
+	}
+	return 1
+}
+
+func runRing(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var listenAddr string
+	fs := flag.NewFlagSet("ring", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&listenAddr, "listen", "127.0.0.1:49990", "loopback listen address for Secure Context UI")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cli, err := shared.newClient(60 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	srv, err := ringui.NewServer(cli, listenAddr)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	err = srv.ListenAndServe(ctx, func(actualAddr string) {
+		fmt.Fprintf(stdout, "Sovereign Ring UI listening on http://%s\n", actualAddr)
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+	return 0
+}
