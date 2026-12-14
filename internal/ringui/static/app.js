@@ -8,6 +8,7 @@ import {
 const state = {
   ringHandle: null,
   repoDir: window.localStorage.getItem("aion_sandbox_repo_dir") || "",
+  pendingReqSeq: 0,
 };
 
 const els = {
@@ -76,13 +77,17 @@ function makeBadge(text, kind = "") {
   return el;
 }
 
-function diffQuery(branchId) {
+function diffQuery(branchId, repoDir) {
   const params = new URLSearchParams();
-  if (state.repoDir) {
-    params.set("repoDir", state.repoDir);
+  if (repoDir) {
+    params.set("repoDir", repoDir);
   }
   params.set("branch", branchId);
   return `/api/diff?${params.toString()}`;
+}
+
+function isNonEmptyString(val) {
+  return typeof val === "string" && val.length > 0;
 }
 
 function repoQuery() {
@@ -229,8 +234,12 @@ function renderDiffFiles(diff, container) {
   }
 }
 
-async function loadCandidateDiff(cand, refs) {
+async function loadCandidateDiff(cand, refs, repoDir) {
+  const diffSeq = ++refs.diffReqSeq;
   const proof = cand.proof || {};
+  refs.diffVerified = false;
+  refs.diffBlocked = true;
+  refs.collapseBtn.disabled = true;
   refs.diffBadge.className = "badge";
   refs.diffBadge.textContent = "Verifying diff...";
   refs.diffAlert.className = "diff-alert hidden";
@@ -238,12 +247,21 @@ async function loadCandidateDiff(cand, refs) {
   refs.diffToggleBtn.disabled = true;
 
   try {
-    const diff = await apiFetch(diffQuery(cand.branch_id));
+    const diff = await apiFetch(diffQuery(cand.branch_id, repoDir));
+    if (diffSeq !== refs.diffReqSeq) {
+      return;
+    }
+    const hasRequiredProofFields =
+      isNonEmptyString(proof.diff_digest) &&
+      isNonEmptyString(proof.base) &&
+      isNonEmptyString(proof.proposal_digest);
     const verified =
-      Boolean(proof.diff_digest) &&
+      hasRequiredProofFields &&
+      diff.branch_id === cand.branch_id &&
       diff.diff_digest === proof.diff_digest &&
       diff.base === proof.base &&
-      diff.proposal_digest === proof.proposal_digest;
+      diff.proposal_digest === proof.proposal_digest &&
+      (!proof.revision || diff.revision === proof.revision);
 
     refs.loaded = true;
     refs.visible = true;
@@ -252,11 +270,13 @@ async function loadCandidateDiff(cand, refs) {
     renderDiffFiles(diff, refs.diffFiles);
 
     if (verified) {
+      refs.diffVerified = true;
       refs.diffBlocked = false;
       refs.collapseBtn.disabled = false;
       refs.diffBadge.className = "badge ok";
       refs.diffBadge.textContent = `DIGEST VERIFIED · ${shortHex(diff.diff_digest, 10)} · +${diff.total_additions ?? 0} / -${diff.total_deletions ?? 0}`;
     } else {
+      refs.diffVerified = false;
       refs.diffBlocked = true;
       refs.collapseBtn.disabled = true;
       refs.diffBadge.className = "badge err";
@@ -267,7 +287,11 @@ async function loadCandidateDiff(cand, refs) {
         `does not match Judge proof (${shortHex(proof.diff_digest, 10)}, base ${shortHex(proof.base, 10)}). Sign & Collapse disabled.`;
     }
   } catch (err) {
+    if (diffSeq !== refs.diffReqSeq) {
+      return;
+    }
     refs.loaded = false;
+    refs.diffVerified = false;
     refs.diffBlocked = true;
     refs.collapseBtn.disabled = true;
     refs.diffBadge.className = "badge err";
@@ -280,11 +304,13 @@ async function loadCandidateDiff(cand, refs) {
         : `Failed to verify diff: ${err.message}. Sign & Collapse disabled.`;
     refs.diffToggleBtn.textContent = "Retry Diff";
   } finally {
-    refs.diffToggleBtn.disabled = false;
+    if (diffSeq === refs.diffReqSeq) {
+      refs.diffToggleBtn.disabled = false;
+    }
   }
 }
 
-function renderPending(data) {
+function renderPending(data, repoDir) {
   els.pendingRev.textContent = `rev ${data.revision || "--"} · base ${data.base || "--"}`;
   els.pendingList.replaceChildren();
 
@@ -409,6 +435,7 @@ function renderPending(data) {
     collapseBtn.className = "btn btn-primary";
     collapseBtn.type = "button";
     collapseBtn.textContent = "Sign & Collapse";
+    collapseBtn.disabled = true;
 
     const discardBtn = document.createElement("button");
     discardBtn.className = "btn btn-danger";
@@ -418,7 +445,9 @@ function renderPending(data) {
     const refs = {
       loaded: false,
       visible: false,
-      diffBlocked: false,
+      diffVerified: false,
+      diffBlocked: true,
+      diffReqSeq: 0,
       diffBadge,
       diffToggleBtn,
       diffAlert,
@@ -428,7 +457,7 @@ function renderPending(data) {
 
     diffToggleBtn.addEventListener("click", () => {
       if (!refs.loaded) {
-        loadCandidateDiff(cand, refs);
+        loadCandidateDiff(cand, refs, repoDir);
         return;
       }
       refs.visible = !refs.visible;
@@ -437,14 +466,14 @@ function renderPending(data) {
     });
 
     collapseBtn.addEventListener("click", () => {
-      if (refs.diffBlocked) {
+      if (!refs.diffVerified || refs.diffBlocked) {
         return;
       }
-      handleCollapse(cand, collapseBtn);
+      handleCollapse(cand, collapseBtn, refs, repoDir);
     });
 
     discardBtn.addEventListener("click", () =>
-      handleDiscard(cand, discardBtn, reasonInput.value.trim())
+      handleDiscard(cand, discardBtn, reasonInput.value.trim(), repoDir)
     );
 
     actions.append(collapseBtn, discardBtn);
@@ -468,16 +497,25 @@ function renderPending(data) {
     els.pendingList.appendChild(card);
 
     if (idx === 0) {
-      loadCandidateDiff(cand, refs);
+      loadCandidateDiff(cand, refs, repoDir);
     }
   });
 }
 
 async function loadPending() {
+  const seq = ++state.pendingReqSeq;
+  const repoDir = state.repoDir;
+  const query = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
   try {
-    const data = await apiFetch(`/api/pending${repoQuery()}`);
-    renderPending(data);
+    const data = await apiFetch(`/api/pending${query}`);
+    if (seq !== state.pendingReqSeq) {
+      return;
+    }
+    renderPending(data, repoDir);
   } catch (err) {
+    if (seq !== state.pendingReqSeq) {
+      return;
+    }
     els.pendingList.replaceChildren();
     const p = document.createElement("p");
     p.className = "muted";
@@ -562,7 +600,11 @@ async function handleEnroll() {
   }
 }
 
-async function handleCollapse(cand, btn) {
+async function handleCollapse(cand, btn, refs, repoDir) {
+  if (!refs.diffVerified || refs.diffBlocked) {
+    showBanner(`Collapse blocked: diff for ${cand.branch_id} is not verified`, "err");
+    return;
+  }
   if (!state.ringHandle) {
     showBanner("Browser Ring keypair is not initialized", "err");
     return;
@@ -579,7 +621,7 @@ async function handleCollapse(cand, btn) {
     const res = await apiFetch("/api/collapse", {
       method: "POST",
       body: JSON.stringify({
-        repo_dir: state.repoDir,
+        repo_dir: repoDir,
         branch_id: cand.branch_id,
         seal,
       }),
@@ -589,17 +631,17 @@ async function handleCollapse(cand, btn) {
   } catch (err) {
     showBanner(`Collapse aborted: ${err.message}`, "err");
   } finally {
-    btn.disabled = false;
+    btn.disabled = !(refs.diffVerified && !refs.diffBlocked);
   }
 }
 
-async function handleDiscard(cand, btn, reason) {
+async function handleDiscard(cand, btn, reason, repoDir) {
   btn.disabled = true;
   try {
     await apiFetch("/api/discard", {
       method: "POST",
       body: JSON.stringify({
-        repo_dir: state.repoDir,
+        repo_dir: repoDir,
         branch_id: cand.branch_id,
         reason: reason || "operator rejected",
       }),
