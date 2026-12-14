@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -174,13 +175,22 @@ func TestRingCryptoJSCanonicalSealV3Vector(t *testing.T) {
 		t.Skip("node not available in PATH; skipping cross-language WebCrypto Ed25519 test")
 	}
 
-	cryptoJSPath, err := filepath.Abs(filepath.Join("static", "ring_crypto.js"))
+	rawJS, err := os.ReadFile(filepath.Join("static", "ring_crypto.js"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	cryptoMJSPath := filepath.Join(t.TempDir(), "ring_crypto.mjs")
+	if err := os.WriteFile(cryptoMJSPath, rawJS, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moduleSlash := filepath.ToSlash(cryptoMJSPath)
+	if !strings.HasPrefix(moduleSlash, "/") {
+		moduleSlash = "/" + moduleSlash
+	}
+	moduleURL := "file://" + moduleSlash
 
 	script := `
-import { generateEphemeralWebCryptoRing, signRingSeal } from "file://` + filepath.ToSlash(cryptoJSPath) + `";
+import { generateEphemeralWebCryptoRing, signRingSeal } from "` + moduleURL + `";
 
 const handle = await generateEphemeralWebCryptoRing("test-node-ring");
 const proof = {
@@ -257,7 +267,7 @@ console.log(JSON.stringify({ identity: handle.identity, seal }));
 
 	// Verify requireUserPresence fails closed when neither WebAuthn nor window.confirm is available.
 	presenceScript := `
-import { generateEphemeralWebCryptoRing, requireUserPresence } from "file://` + filepath.ToSlash(cryptoJSPath) + `";
+import { generateEphemeralWebCryptoRing, requireUserPresence } from "` + moduleURL + `";
 const handle = await generateEphemeralWebCryptoRing("test-node-ring");
 try {
   await requireUserPresence(handle.identity, { brief: { base: "b0", files_changed: [], draft_previews: [], taint_level: 0, residual_count: 0 } });
