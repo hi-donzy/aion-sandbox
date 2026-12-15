@@ -100,8 +100,14 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runCompose(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "branches":
 		return runBranches(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "pending":
+		return runPending(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "diff":
 		return runDiff(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "discard":
+		return runDiscard(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "log":
+		return runLog(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "ring":
 		return runRing(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "help", "-h", "--help":
@@ -121,9 +127,12 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  status    Verify pinned TLS 1.3 connectivity and print boled status")
 	fmt.Fprintln(w, "  run       Execute a zero-credential sandboxed run via /v2/evolve")
 	fmt.Fprintln(w, "  race      Execute N competing branches in parallel via /v2/race")
+	fmt.Fprintln(w, "  pending   List pending verified candidates and Point-A obligations")
+	fmt.Fprintln(w, "  diff      Fetch digest-verified unified diff for a pending branch")
 	fmt.Fprintln(w, "  compose   Merge two orthogonal verified branches via /v2/compose")
 	fmt.Fprintln(w, "  branches  List live/recent branch execution phases via /v2/branches")
-	fmt.Fprintln(w, "  diff      Fetch digest-verified unified diff for a pending branch")
+	fmt.Fprintln(w, "  discard   Discard a pending candidate branch and record a Scar")
+	fmt.Fprintln(w, "  log       Print recent COMMITTED / SCAR ledger entries")
 	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
 	fmt.Fprintln(w, "  version   Print version information")
 }
@@ -606,6 +615,236 @@ func runBranches(ctx context.Context, args []string, shared sharedFlags, getenv 
 	}
 	_ = tw.Flush()
 	return 0
+}
+
+func runPending(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("pending", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	pendCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resp, err := cli.Pending(pendCtx, repoDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: pending failed: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "revision:    %s\n", resp.Revision)
+	fmt.Fprintf(stdout, "base:        %s\n", resp.Base)
+
+	if len(resp.Candidates) == 0 {
+		fmt.Fprintln(stdout, "candidates:  none")
+	} else {
+		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+		fmt.Fprintln(tw, "\nBRANCH_ID\tGOAL_ID\tFILES\tTAINT_LEVEL\tRULE_ID\tDIFF_DIGEST\tPROPOSAL_DIGEST")
+		for _, c := range resp.Candidates {
+			files := "-"
+			if len(c.Proof.Brief.FilesChanged) > 0 {
+				files = strings.Join(c.Proof.Brief.FilesChanged, ",")
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				c.BranchID,
+				c.GoalID,
+				files,
+				c.Proof.Brief.TaintLevel,
+				c.Proof.Brief.RuleID,
+				shortDigest(c.Proof.DiffDigest),
+				shortDigest(c.Proof.ProposalDigest),
+			)
+		}
+		_ = tw.Flush()
+	}
+
+	fmt.Fprintf(stdout, "\nobligations: %d\n", len(resp.Obligations))
+	for _, ob := range resp.Obligations {
+		if b, err := json.Marshal(ob); err == nil {
+			fmt.Fprintf(stdout, "  - %s\n", string(b))
+		} else {
+			fmt.Fprintf(stdout, "  - %v\n", ob)
+		}
+	}
+	return 0
+}
+
+func runLog(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		limit   int
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.IntVar(&limit, "limit", 20, "maximum number of recent entries to display (0 for all)")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if limit < 0 {
+		fmt.Fprintln(stderr, "error: --limit must be >= 0")
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	logCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	entries, err := cli.Log(logCtx, repoDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: log failed: %v\n", err)
+		return 1
+	}
+
+	if limit > 0 && len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(entries); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	if len(entries) == 0 {
+		fmt.Fprintln(stdout, "log: empty")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "SEQ\tKIND\tTASK_ID\tBASE_STATE\tDIFF_DIGEST\tTIMESTAMP\tSUMMARY")
+	for _, e := range entries {
+		ts := ""
+		if !e.CreatedAt.IsZero() {
+			ts = e.CreatedAt.UTC().Format(time.RFC3339)
+		}
+		fmt.Fprintf(tw, "%d\t%s\t%s\t%s\t%s\t%s\t%s\n",
+			e.Seq,
+			e.Kind,
+			e.TaskID,
+			e.BaseState,
+			shortDigest(e.DiffDigest),
+			ts,
+			e.Summary,
+		)
+	}
+	_ = tw.Flush()
+	return 0
+}
+
+func runDiscard(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		branch  string
+		reason  string
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("discard", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&branch, "branch", "", "pending candidate branch ID to discard")
+	fs.StringVar(&reason, "reason", "", "optional Scar reason")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	branchTrim := strings.TrimSpace(branch)
+	if branchTrim == "" {
+		fmt.Fprintln(stderr, "error: --branch is required")
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	discardCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resp, err := cli.Discard(discardCtx, client.DiscardRequest{
+		RepoDir:  repoDir,
+		BranchID: branchTrim,
+		Reason:   reason,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: discard failed: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stdout, "status:   %s\n", resp.Status)
+	fmt.Fprintf(stdout, "branch:   %s\n", resp.BranchID)
+	if strings.TrimSpace(reason) != "" {
+		fmt.Fprintf(stdout, "reason:   %s\n", strings.TrimSpace(reason))
+	}
+	fmt.Fprintln(stdout, "note:     branch discarded and Scar recorded")
+	return 0
+}
+
+func shortDigest(d string) string {
+	if len(d) > 12 {
+		return d[:12]
+	}
+	return d
 }
 
 func runDiff(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {

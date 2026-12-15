@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hi-donzy/aion-sandbox/internal/client"
 )
@@ -531,5 +533,159 @@ func TestCLIRaceComposeBranches(t *testing.T) {
 	var br client.BranchesResponse
 	if err := json.Unmarshal(out.Bytes(), &br); err != nil || br.Revision != "r4" || len(br.Branches) != 2 {
 		t.Fatalf("unexpected branches --json output: err=%v br=%+v", err, br)
+	}
+}
+
+func TestCLIPendingLogDiscard(t *testing.T) {
+	var lastDiscard client.DiscardRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/pending":
+			_ = json.NewEncoder(w).Encode(client.PendingResponse{
+				Revision: "rev-9",
+				Base:     "base-abc",
+				Candidates: []client.CandidateSummary{
+					{
+						BranchID: "cand-1",
+						GoalID:   "goal-1",
+						Proof: client.JudgeProof{
+							DiffDigest:     "0123456789abcdef0000",
+							ProposalDigest: "fedcba98765432100000",
+							Brief: client.JudgeBrief{
+								FilesChanged: []string{"a.go", "b.go"},
+								TaintLevel:   1,
+								RuleID:       "cli-rule",
+							},
+						},
+					},
+				},
+				Obligations: []any{"point-a-1"},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/log":
+			entries := make([]client.LogEntry, 0, 25)
+			baseTime := time.Date(2026, 12, 15, 1, 0, 0, 0, time.UTC)
+			for i := 1; i <= 25; i++ {
+				kind := "COMMITTED"
+				if i%2 == 0 {
+					kind = "SCAR"
+				}
+				entries = append(entries, client.LogEntry{
+					Seq:        uint64(i),
+					Kind:       kind,
+					TaskID:     fmt.Sprintf("task-%02d", i),
+					BaseState:  "base-abc",
+					DiffDigest: "abcdef1234567890",
+					Summary:    fmt.Sprintf("entry %d", i),
+					CreatedAt:  baseTime.Add(time.Duration(i) * time.Minute),
+				})
+			}
+			_ = json.NewEncoder(w).Encode(entries)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/discard":
+			if err := json.NewDecoder(r.Body).Decode(&lastDiscard); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.DiscardResponse{
+				Status:   "discarded",
+				BranchID: lastDiscard.BranchID,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	getenv := func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return srv.URL
+		}
+		return ""
+	}
+
+	// 1. pending table & --json.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"pending", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pending expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{"rev-9", "base-abc", "cand-1", "goal-1", "a.go,b.go", "cli-rule", "0123456789ab", "fedcba987654", "obligations: 1", "point-a-1"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pending output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"pending", "--repo", "/repo", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pending --json expected 0, got %d", code)
+	}
+	var pend client.PendingResponse
+	if err := json.Unmarshal(out.Bytes(), &pend); err != nil || pend.Revision != "rev-9" || len(pend.Candidates) != 1 {
+		t.Fatalf("unexpected pending --json: err=%v pend=%+v", err, pend)
+	}
+
+	// 2. log defaults to latest 20 entries, --limit 0 shows all 25, --limit -1 exits 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"log", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("log expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "task-05") || !strings.Contains(out.String(), "task-06") || !strings.Contains(out.String(), "task-25") {
+		t.Fatalf("log default --limit 20 should show seq 6..25:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "abcdef123456") || !strings.Contains(out.String(), "SCAR") {
+		t.Fatalf("log output missing digest/kind:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"log", "--repo", "/repo", "--limit", "0", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("log --limit 0 --json expected 0, got %d", code)
+	}
+	var allEntries []client.LogEntry
+	if err := json.Unmarshal(out.Bytes(), &allEntries); err != nil || len(allEntries) != 25 {
+		t.Fatalf("expected 25 log entries with --limit 0, got err=%v len=%d", err, len(allEntries))
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"log", "--repo", "/repo", "--limit", "-1"}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("log --limit -1 expected exit 2, got %d", code)
+	}
+
+	// 3. discard requires --branch (exit 2), succeeds and records Scar.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"discard", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("discard without --branch expected exit 2, got %d", code)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"discard", "--repo", "/repo", "--branch", "cand-1", "--reason", "superseded"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("discard expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastDiscard.BranchID != "cand-1" || lastDiscard.Reason != "superseded" || lastDiscard.RepoDir != "/repo" {
+		t.Fatalf("unexpected discard request: %+v", lastDiscard)
+	}
+	if !strings.Contains(out.String(), "cand-1") || !strings.Contains(out.String(), "Scar") {
+		t.Fatalf("unexpected discard output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"discard", "--repo", "/repo", "--branch", "cand-2", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("discard --json expected 0, got %d", code)
+	}
+	var discResp client.DiscardResponse
+	if err := json.Unmarshal(out.Bytes(), &discResp); err != nil || discResp.BranchID != "cand-2" || discResp.Status != "discarded" {
+		t.Fatalf("unexpected discard --json: err=%v resp=%+v", err, discResp)
 	}
 }
