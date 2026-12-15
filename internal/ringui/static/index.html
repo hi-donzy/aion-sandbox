@@ -76,8 +76,101 @@
 
       <section class="card">
         <div class="card-header">
+          <h2>Live Branches &amp; Gate</h2>
+          <div class="badge-row">
+            <span id="gate-pill" class="badge">Gate: --</span>
+            <span id="branches-polling-pill" class="pill hidden">Polling 1.5s</span>
+          </div>
+        </div>
+        <div id="branches-strip" class="branches-strip">
+          <p class="muted">No active or recent branches.</p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Task &amp; N-Way Race Dispatcher</h2>
+          <span id="race-status-pill" class="pill">Idle</span>
+        </div>
+        <form id="race-form" class="race-form">
+          <div class="race-grid">
+            <div class="field">
+              <label for="race-preset">Agent Preset</label>
+              <select id="race-preset">
+                <option value="custom">Custom Shell</option>
+                <option value="claude">Claude Code (phantom key)</option>
+                <option value="codex">Codex CLI (phantom key)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="race-ring-select">Ring Identity</label>
+              <select id="race-ring-select"></select>
+            </div>
+            <div class="field">
+              <label for="race-count">Parallel Count (1–4)</label>
+              <input id="race-count" type="number" min="1" max="4" value="2" />
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="race-rule">Clean-Room Judge Rule (--rule)</label>
+            <input
+              id="race-rule"
+              type="text"
+              placeholder="go test ./..."
+              autocomplete="off"
+              required
+            />
+          </div>
+
+          <div class="field">
+            <label for="race-cmd">Single Command (replicated across Count)</label>
+            <input
+              id="race-cmd"
+              type="text"
+              placeholder="sh -c 'echo ok > out.txt'"
+              autocomplete="off"
+            />
+          </div>
+
+          <div class="field">
+            <label for="race-candidates">Or Multi-Candidate Lines (optional, one branch=command per line; overrides Count &amp; Single Command)</label>
+            <textarea
+              id="race-candidates"
+              rows="3"
+              placeholder="b1=sh -c 'echo v1 > a.txt'&#10;b2=sh -c 'echo v2 > b.txt'"
+            ></textarea>
+          </div>
+
+          <div class="race-controls">
+            <div class="race-checks">
+              <label class="check-label">
+                <input id="race-keep-all" type="checkbox" checked />
+                Keep All Survivors (Human Judge)
+              </label>
+              <label class="check-label">
+                <input id="race-freeze" type="checkbox" checked />
+                Freeze Winners
+              </label>
+            </div>
+            <button id="race-submit-btn" class="btn btn-primary" type="submit">Dispatch Race</button>
+          </div>
+        </form>
+        <div id="race-outcome" class="race-outcome hidden"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
           <h2>Pending Proposals · 5-Second Sovereign Review</h2>
           <span id="pending-rev" class="mono muted">--</span>
+        </div>
+        <div id="compose-bar" class="compose-bar hidden">
+          <span class="compose-title mono">Orthogonal Compose (P1 &#8853; P2)</span>
+          <select id="compose-b1" aria-label="Compose Branch 1"></select>
+          <span class="mono muted">&#8853;</span>
+          <select id="compose-b2" aria-label="Compose Branch 2"></select>
+          <input id="compose-out" type="text" placeholder="Optional merged branch ID" autocomplete="off" />
+          <button id="compose-btn" class="btn btn-primary" type="button">Compose Orthogonal</button>
         </div>
         <div id="pending-list" class="stack">
           <p class="muted">Loading pending proposals...</p>

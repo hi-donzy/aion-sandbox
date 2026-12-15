@@ -376,3 +376,131 @@ try {
 		t.Fatalf("unexpected error message from requireUserPresence: %q", pOut.String())
 	}
 }
+
+func TestRingUIRaceComposeBranches(t *testing.T) {
+	boled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/branches":
+			_ = json.NewEncoder(w).Encode(client.BranchesResponse{
+				Revision: "r5",
+				Base:     "base-5",
+				GateURL:  "http://127.0.0.1:49984",
+				Branches: []client.BranchProgress{
+					{BranchID: "race-1", Phase: "running", Driver: "pivot-container", DurationMS: 200},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			var req client.RaceAPIPayload
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "g-ui",
+				JudgeMode:      "human",
+				WinnerBranchID: "b1",
+				Survivors:      []client.SurvivorCandidate{{BranchID: "b1", Driver: "pivot-container"}},
+				Outcomes:       []client.BranchOutcome{{BranchID: "b1", Status: "survivor"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/compose":
+			var req client.ComposeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.Branch1 == "conflict" {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "non-orthogonal overlap"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.ComposeResponse{
+				Status:   "verified",
+				BranchID: "compose-ui",
+				Proof:    &client.JudgeProof{Base: "base-5", DiffDigest: "dd-ui"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer boled.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: boled.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ringui.NewServer(cli, "127.0.0.1:49990")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. GET /api/branches succeeds; POST /api/branches -> 405.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/branches?repoDir=/r", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "http://127.0.0.1:49984") {
+		t.Fatalf("GET /api/branches failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	postBranches := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/branches", nil)
+	postBranches.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, postBranches)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/branches, got %d", rec.Code)
+	}
+
+	// 2. Cross-port Origin rejected with 403 on POST /api/race and POST /api/compose.
+	for _, path := range []string{"/api/race", "/api/compose"} {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990"+path, strings.NewReader(`{}`))
+		r.Header.Set("Origin", "http://127.0.0.1:9999")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("POST %s cross-port Origin expected 403, got %d", path, w.Code)
+		}
+	}
+
+	// 3. Valid POST /api/race.
+	raceBody := `{"repo_dir":"/r","race":{"goal":{"rules":{"id":"r1","command":"go test ./..."}},"candidates":[{"branch_id":"b1","command":"echo 1"}]}}`
+	raceReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/race", strings.NewReader(raceBody))
+	raceReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, raceReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"winner_branch_id":"b1"`) {
+		t.Fatalf("POST /api/race failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. POST /api/compose verified & 409 conflict propagation.
+	compReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/compose", strings.NewReader(`{"repo_dir":"/r","branch_1":"b1","branch_2":"b2"}`))
+	compReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, compReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"branch_id":"compose-ui"`) {
+		t.Fatalf("POST /api/compose failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	conflictReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/compose", strings.NewReader(`{"repo_dir":"/r","branch_1":"conflict","branch_2":"b2"}`))
+	conflictReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, conflictReq)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "non-orthogonal overlap") {
+		t.Fatalf("POST /api/compose conflict expected 409, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Embedded app.js includes Day 3 endpoints and zero innerHTML.
+	appReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/app.js", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, appReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js status=%d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "innerHTML") {
+		t.Fatal("app.js must not use innerHTML")
+	}
+	for _, want := range []string{"/api/branches", "/api/race", "/api/compose"} {
+		if !strings.Contains(rec.Body.String(), want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}

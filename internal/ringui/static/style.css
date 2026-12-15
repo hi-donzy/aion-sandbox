@@ -511,8 +511,165 @@ body {
   color: var(--err);
 }
 
-.log-kind.seal {
+.log-kind.seal,
+.log-kind.committed {
   color: var(--ok);
+}
+
+.log-digest {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  margin-left: 6px;
+}
+
+.branches-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+
+.branch-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.phase-badge {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+}
+
+.phase-badge.phase-running,
+.phase-badge.phase-judging {
+  color: var(--accent);
+  border-color: rgba(59, 130, 246, 0.45);
+}
+
+.phase-badge.phase-verified,
+.phase-badge.phase-collapsed {
+  color: var(--ok);
+  border-color: rgba(34, 197, 94, 0.45);
+}
+
+.phase-badge.phase-frozen {
+  color: #22d3ee;
+  border-color: rgba(34, 211, 238, 0.45);
+}
+
+.phase-badge.phase-pruned,
+.phase-badge.phase-error {
+  color: var(--err);
+  border-color: rgba(239, 68, 68, 0.45);
+}
+
+.phase-badge.phase-discarded {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+
+.race-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.race-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field label {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.field input,
+.field select,
+.field textarea,
+.compose-bar select,
+.compose-bar input {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 7px 10px;
+  font-family: var(--mono);
+  font-size: 12.5px;
+}
+
+.race-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.race-checks {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.check-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.race-outcome {
+  margin-top: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compose-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  background: var(--surface-2);
+  border: 1px solid rgba(59, 130, 246, 0.35);
+  border-radius: 6px;
+}
+
+.compose-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.compose-bar input {
+  min-width: 180px;
 }
 
 .banner {

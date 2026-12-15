@@ -9,6 +9,10 @@ const state = {
   ringHandle: null,
   repoDir: window.localStorage.getItem("aion_sandbox_repo_dir") || "",
   pendingReqSeq: 0,
+  branchesReqSeq: 0,
+  raceInFlight: false,
+  branchesPollTimer: null,
+  enrolledRings: [],
 };
 
 const els = {
@@ -27,6 +31,26 @@ const els = {
   webAuthnStatus: document.getElementById("webauthn-status"),
   repoForm: document.getElementById("repo-form"),
   repoInput: document.getElementById("repo-input"),
+  gatePill: document.getElementById("gate-pill"),
+  branchesPollingPill: document.getElementById("branches-polling-pill"),
+  branchesStrip: document.getElementById("branches-strip"),
+  raceStatusPill: document.getElementById("race-status-pill"),
+  raceForm: document.getElementById("race-form"),
+  racePreset: document.getElementById("race-preset"),
+  raceRingSelect: document.getElementById("race-ring-select"),
+  raceCount: document.getElementById("race-count"),
+  raceRule: document.getElementById("race-rule"),
+  raceCmd: document.getElementById("race-cmd"),
+  raceCandidates: document.getElementById("race-candidates"),
+  raceKeepAll: document.getElementById("race-keep-all"),
+  raceFreeze: document.getElementById("race-freeze"),
+  raceSubmitBtn: document.getElementById("race-submit-btn"),
+  raceOutcome: document.getElementById("race-outcome"),
+  composeBar: document.getElementById("compose-bar"),
+  composeB1: document.getElementById("compose-b1"),
+  composeB2: document.getElementById("compose-b2"),
+  composeOut: document.getElementById("compose-out"),
+  composeBtn: document.getElementById("compose-btn"),
   pendingRev: document.getElementById("pending-rev"),
   pendingList: document.getElementById("pending-list"),
   logCount: document.getElementById("log-count"),
@@ -120,10 +144,12 @@ async function loadStatus() {
     els.baseState.textContent = arch.baseState || "--";
 
     const rings = Array.isArray(data.rings) ? data.rings : [];
+    state.enrolledRings = rings;
     const enrolled = state.ringHandle
       ? rings.some((r) => r.ring_id === state.ringHandle.identity.ring_id)
       : false;
     els.enrolledCount.textContent = `${rings.length}${enrolled ? " (this browser enrolled)" : ""}`;
+    renderRingSelect(rings);
   } catch (err) {
     els.connDot.className = "brand-dot err";
     els.connBadge.className = "badge err";
@@ -315,6 +341,7 @@ function renderPending(data, repoDir) {
   els.pendingList.replaceChildren();
 
   const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+  renderComposeBar(candidates);
   if (candidates.length === 0) {
     const p = document.createElement("p");
     p.className = "muted";
@@ -547,16 +574,23 @@ function renderLog(entries) {
 
     const kind = document.createElement("span");
     const kindName = String(entry.kind || "INFO");
+    const kindLower = kindName.toLowerCase();
     kind.className = "log-kind";
-    if (kindName.toLowerCase().includes("scar")) {
+    if (kindLower.includes("scar")) {
       kind.classList.add("scar");
-    } else if (kindName.toLowerCase().includes("seal") || kindName.toLowerCase().includes("collapse")) {
-      kind.classList.add("seal");
+    } else if (kindLower.includes("commit") || kindLower.includes("seal") || kindLower.includes("collapse")) {
+      kind.classList.add("committed");
     }
     kind.textContent = kindName;
 
     const summary = document.createElement("span");
     summary.textContent = entry.summary || "";
+    if (entry.diff_digest) {
+      const digest = document.createElement("span");
+      digest.className = "log-digest";
+      digest.textContent = `[diff:${shortHex(entry.diff_digest, 10)}]`;
+      summary.appendChild(digest);
+    }
 
     const ts = document.createElement("span");
     ts.className = "mono muted";
@@ -656,7 +690,342 @@ async function handleDiscard(cand, btn, reason, repoDir) {
 }
 
 async function refreshAll() {
-  await Promise.all([loadStatus(), loadPending(), loadLog()]);
+  await Promise.all([loadStatus(), loadBranches(), loadPending(), loadLog()]);
+}
+
+function renderRingSelect(rings) {
+  const prev = els.raceRingSelect.value;
+  els.raceRingSelect.replaceChildren();
+  const browserRingID = state.ringHandle?.identity?.ring_id || "";
+  const seen = new Set();
+
+  for (const r of rings) {
+    if (!r.ring_id || seen.has(r.ring_id)) {
+      continue;
+    }
+    seen.add(r.ring_id);
+    const opt = document.createElement("option");
+    opt.value = r.ring_id;
+    opt.textContent = r.ring_id === browserRingID
+      ? `${r.ring_id} (browser)`
+      : `${r.ring_id} (${r.device_label || "enrolled"})`;
+    els.raceRingSelect.appendChild(opt);
+  }
+
+  if (browserRingID && !seen.has(browserRingID)) {
+    const opt = document.createElement("option");
+    opt.value = browserRingID;
+    opt.textContent = `${browserRingID} (browser · unenrolled)`;
+    els.raceRingSelect.appendChild(opt);
+  }
+
+  if (prev && Array.from(els.raceRingSelect.options).some((o) => o.value === prev)) {
+    els.raceRingSelect.value = prev;
+  } else if (browserRingID && seen.has(browserRingID)) {
+    els.raceRingSelect.value = browserRingID;
+  }
+}
+
+function renderBranches(data) {
+  const gateURL = String(data?.gate_url || "").trim();
+  if (gateURL) {
+    els.gatePill.className = "badge ok";
+    els.gatePill.textContent = `Gate: ${gateURL}`;
+  } else {
+    els.gatePill.className = "badge";
+    els.gatePill.textContent = "Gate: disabled";
+  }
+
+  els.branchesStrip.replaceChildren();
+  const branches = Array.isArray(data?.branches) ? data.branches : [];
+  if (branches.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No active or recent branches.";
+    els.branchesStrip.appendChild(p);
+    return;
+  }
+
+  for (const b of branches) {
+    const pill = document.createElement("div");
+    pill.className = "branch-pill";
+
+    const idEl = document.createElement("span");
+    idEl.textContent = b.branch_id || "--";
+
+    const phase = String(b.phase || "unknown").toLowerCase();
+    const phaseEl = document.createElement("span");
+    phaseEl.className = `phase-badge phase-${phase}`;
+    phaseEl.textContent = phase;
+
+    const metaEl = document.createElement("span");
+    metaEl.className = "muted";
+    const parts = [];
+    if (b.driver) parts.push(b.driver);
+    if (typeof b.duration_ms === "number") parts.push(`${b.duration_ms}ms`);
+    if (b.files_changed > 0) parts.push(`${b.files_changed}f`);
+    metaEl.textContent = parts.join(" · ");
+
+    pill.append(idEl, phaseEl, metaEl);
+    if (b.scar_reason) {
+      pill.title = b.scar_reason;
+    }
+    els.branchesStrip.appendChild(pill);
+  }
+}
+
+async function loadBranches() {
+  const seq = ++state.branchesReqSeq;
+  const repoDir = state.repoDir;
+  const query = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
+  try {
+    const data = await apiFetch(`/api/branches${query}`);
+    if (seq !== state.branchesReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
+    renderBranches(data);
+  } catch (err) {
+    if (seq !== state.branchesReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
+    els.gatePill.className = "badge err";
+    els.gatePill.textContent = "Gate: error";
+    els.branchesStrip.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = `Failed to load branches: ${err.message}`;
+    els.branchesStrip.appendChild(p);
+  }
+}
+
+function startBranchesPolling() {
+  stopBranchesPolling();
+  if (!state.raceInFlight) {
+    return;
+  }
+  els.branchesPollingPill.className = "pill";
+  state.branchesPollTimer = window.setInterval(() => {
+    if (!state.raceInFlight) {
+      stopBranchesPolling();
+      return;
+    }
+    loadBranches();
+  }, 1500);
+}
+
+function stopBranchesPolling() {
+  if (state.branchesPollTimer !== null) {
+    window.clearInterval(state.branchesPollTimer);
+    state.branchesPollTimer = null;
+  }
+  els.branchesPollingPill.className = "pill hidden";
+}
+
+function applyPreset() {
+  const preset = els.racePreset.value;
+  if (preset === "claude") {
+    els.raceCmd.value = 'ANTHROPIC_API_KEY=sk-ant-phantom-gate claude -p "Implement the task and ensure tests pass"';
+  } else if (preset === "codex") {
+    els.raceCmd.value = 'OPENAI_API_KEY=sk-openai-phantom-gate codex exec "Implement the task and ensure tests pass"';
+  } else if (!els.raceCmd.value.trim()) {
+    els.raceCmd.value = "sh -c 'echo ok > out.txt'";
+  }
+}
+
+function renderRaceOutcome(res) {
+  els.raceOutcome.className = "race-outcome";
+  els.raceOutcome.replaceChildren();
+
+  const header = document.createElement("div");
+  header.className = "mono";
+  const winner = res.winner_branch_id || "none";
+  header.textContent =
+    `Race ${res.goal_id || "--"} (${res.judge_mode || "auto"}) · winner=${winner} · ` +
+    `pruned=${res.pruned_count ?? 0} · ${res.duration_ms ?? 0}ms`;
+  els.raceOutcome.appendChild(header);
+
+  const outcomes = Array.isArray(res.outcomes) ? res.outcomes : [];
+  if (outcomes.length > 0) {
+    const row = document.createElement("div");
+    row.className = "branches-strip";
+    for (const o of outcomes) {
+      const pill = document.createElement("div");
+      pill.className = "branch-pill";
+      const kind = o.status === "winner" || o.status === "survivor" ? "ok" : o.status === "pruned" || o.status === "step_error" ? "err" : "warn";
+      const badge = makeBadge(o.status || "--", kind);
+      const label = document.createElement("span");
+      label.textContent = `${o.branch_id} (${o.duration_ms ?? 0}ms)`;
+      pill.append(label, badge);
+      if (o.scar_reason) {
+        pill.title = o.scar_reason;
+      }
+      row.appendChild(pill);
+    }
+    els.raceOutcome.appendChild(row);
+  }
+}
+
+async function handleRaceSubmit(e) {
+  e.preventDefault();
+  if (state.raceInFlight) {
+    return;
+  }
+  const rule = els.raceRule.value.trim();
+  if (!rule) {
+    showBanner("Judge rule (--rule) is required", "err");
+    return;
+  }
+  const ringID = els.raceRingSelect.value.trim() || state.ringHandle?.identity?.ring_id || "";
+  if (!ringID) {
+    showBanner("Enroll or select a Ring Identity first", "err");
+    return;
+  }
+
+  const lines = els.raceCandidates.value
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  let candidates = [];
+  let count = 0;
+  if (lines.length > 0) {
+    for (const line of lines) {
+      const idx = line.indexOf("=");
+      if (idx <= 0 || idx === line.length - 1) {
+        showBanner(`Invalid candidate line "${line}" (expected branch=command)`, "err");
+        return;
+      }
+      const branch = line.slice(0, idx).trim();
+      const cmd = line.slice(idx + 1).trim();
+      if (!branch || !cmd) {
+        showBanner(`Invalid candidate line "${line}" (expected branch=command)`, "err");
+        return;
+      }
+      candidates.push({ branch_id: branch, command: cmd });
+    }
+  } else {
+    const singleCmd = els.raceCmd.value.trim();
+    if (!singleCmd) {
+      showBanner("Provide a Single Command or Multi-Candidate lines", "err");
+      return;
+    }
+    const parsedCount = Number.parseInt(els.raceCount.value, 10);
+    count = Number.isFinite(parsedCount) ? Math.min(4, Math.max(1, parsedCount)) : 2;
+    candidates = [{ command: singleCmd }];
+  }
+
+  state.raceInFlight = true;
+  els.raceSubmitBtn.disabled = true;
+  els.raceStatusPill.textContent = "Running...";
+  startBranchesPolling();
+
+  try {
+    const res = await apiFetch("/api/race", {
+      method: "POST",
+      body: JSON.stringify({
+        repo_dir: state.repoDir,
+        race: {
+          goal: {
+            objective: "Ring UI Race",
+            rules: { id: "ui-race-rule", command: rule },
+            quota: {
+              max_steps: 32,
+              max_tokens: 128000,
+              max_cost_micros: 1000000,
+              max_wall_time: 300000000000,
+              max_disk_bytes: 268435456,
+            },
+            issued_by_ring: ringID,
+            issued_at: new Date().toISOString(),
+          },
+          candidates,
+          count,
+          keep_all_survivors: els.raceKeepAll.checked,
+          freeze_winner: els.raceFreeze.checked,
+        },
+      }),
+    });
+    renderRaceOutcome(res);
+    const passed = Boolean(res.winner_branch_id) || (Array.isArray(res.survivors) && res.survivors.length > 0);
+    showBanner(
+      passed
+        ? `Race finished: winner=${res.winner_branch_id || res.survivors[0]?.branch_id}`
+        : `Race finished with 0 survivors (${res.pruned_count ?? 0} pruned)`,
+      passed ? "ok" : "err"
+    );
+    await refreshAll();
+  } catch (err) {
+    showBanner(`Race failed: ${err.message}`, "err");
+  } finally {
+    state.raceInFlight = false;
+    stopBranchesPolling();
+    els.raceSubmitBtn.disabled = false;
+    els.raceStatusPill.textContent = "Idle";
+  }
+}
+
+function renderComposeBar(candidates) {
+  if (!Array.isArray(candidates) || candidates.length < 2) {
+    els.composeBar.className = "compose-bar hidden";
+    els.composeB1.replaceChildren();
+    els.composeB2.replaceChildren();
+    return;
+  }
+  els.composeBar.className = "compose-bar";
+  const prev1 = els.composeB1.value;
+  const prev2 = els.composeB2.value;
+  els.composeB1.replaceChildren();
+  els.composeB2.replaceChildren();
+
+  for (const c of candidates) {
+    const o1 = document.createElement("option");
+    o1.value = c.branch_id;
+    o1.textContent = c.branch_id;
+    els.composeB1.appendChild(o1);
+
+    const o2 = document.createElement("option");
+    o2.value = c.branch_id;
+    o2.textContent = c.branch_id;
+    els.composeB2.appendChild(o2);
+  }
+
+  const ids = candidates.map((c) => c.branch_id);
+  els.composeB1.value = ids.includes(prev1) ? prev1 : ids[0];
+  els.composeB2.value = ids.includes(prev2) && prev2 !== els.composeB1.value ? prev2 : ids[1];
+}
+
+async function handleCompose() {
+  const b1 = els.composeB1.value;
+  const b2 = els.composeB2.value;
+  if (!b1 || !b2 || b1 === b2) {
+    showBanner("Select two distinct verified branches to compose", "err");
+    return;
+  }
+  els.composeBtn.disabled = true;
+  try {
+    const res = await apiFetch("/api/compose", {
+      method: "POST",
+      body: JSON.stringify({
+        repo_dir: state.repoDir,
+        branch_1: b1,
+        branch_2: b2,
+        merged_branch_id: els.composeOut.value.trim(),
+      }),
+    });
+    if (res.status === "verified") {
+      els.composeOut.value = "";
+      showBanner(`Composed orthogonal branch ${res.branch_id} -> ready for 5-Second Review`, "ok");
+      await refreshAll();
+    } else {
+      const reason = res.scar?.reason || "compose pruned by Judge";
+      showBanner(`Compose pruned: ${reason}`, "err");
+      await refreshAll();
+    }
+  } catch (err) {
+    showBanner(`Compose failed: ${err.message}`, "err");
+  } finally {
+    els.composeBtn.disabled = false;
+  }
 }
 
 els.refreshBtn.addEventListener("click", () => {
@@ -665,9 +1034,14 @@ els.refreshBtn.addEventListener("click", () => {
 });
 
 els.enrollBtn.addEventListener("click", handleEnroll);
+els.racePreset.addEventListener("change", applyPreset);
+els.raceForm.addEventListener("submit", handleRaceSubmit);
+els.composeBtn.addEventListener("click", handleCompose);
 
 els.repoForm.addEventListener("submit", (e) => {
   e.preventDefault();
+  stopBranchesPolling();
+  state.branchesReqSeq++;
   state.repoDir = els.repoInput.value.trim();
   window.localStorage.setItem("aion_sandbox_repo_dir", state.repoDir);
   clearBanner();

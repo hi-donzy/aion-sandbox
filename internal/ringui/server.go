@@ -77,6 +77,9 @@ func NewServer(cli *client.Client, listenAddr string) (*Server, error) {
 	mux.HandleFunc("/api/status", s.handleStatus)
 	mux.HandleFunc("/api/rings", s.handleRings)
 	mux.HandleFunc("/api/pending", s.handlePending)
+	mux.HandleFunc("/api/branches", s.handleBranches)
+	mux.HandleFunc("/api/race", s.handleRace)
+	mux.HandleFunc("/api/compose", s.handleCompose)
 	mux.HandleFunc("/api/diff", s.handleDiff)
 	mux.HandleFunc("/api/log", s.handleLog)
 	mux.HandleFunc("/api/collapse", s.handleCollapse)
@@ -240,6 +243,68 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	}
 	repoDir := r.URL.Query().Get("repoDir")
 	res, err := s.client.Pending(r.Context(), repoDir)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleBranches(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	repoDir := r.URL.Query().Get("repoDir")
+	res, err := s.client.Branches(r.Context(), repoDir)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRace(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req client.RaceAPIPayload
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(req.Race.Candidates) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "race requires at least one candidate")
+		return
+	}
+	if strings.TrimSpace(req.Race.Goal.Rules.Command) == "" {
+		writeJSONError(w, http.StatusBadRequest, "race goal rules.command is required")
+		return
+	}
+	res, err := s.client.Race(r.Context(), req)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCompose(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req client.ComposeRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Branch1) == "" || strings.TrimSpace(req.Branch2) == "" {
+		writeJSONError(w, http.StatusBadRequest, "branch_1 and branch_2 are required")
+		return
+	}
+	res, err := s.client.Compose(r.Context(), req)
 	if err != nil {
 		writeProxyError(w, err)
 		return
