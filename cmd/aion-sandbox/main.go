@@ -349,6 +349,17 @@ func runRace(ctx context.Context, args []string, shared sharedFlags, getenv func
 		return 2
 	}
 
+	countSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "count" {
+			countSet = true
+		}
+	})
+	if len(cmdSpec) > 0 && countSet {
+		fmt.Fprintln(stderr, "error: --count and --cmd are mutually exclusive")
+		return 2
+	}
+
 	var candidates []client.RaceCandidate
 	var reqCount int
 	if len(cmdSpec) > 0 {
@@ -488,8 +499,14 @@ func runCompose(ctx context.Context, args []string, shared sharedFlags, getenv f
 		return 2
 	}
 
-	if strings.TrimSpace(b1) == "" || strings.TrimSpace(b2) == "" {
+	b1Trim := strings.TrimSpace(b1)
+	b2Trim := strings.TrimSpace(b2)
+	if b1Trim == "" || b2Trim == "" {
 		fmt.Fprintln(stderr, "error: --b1 and --b2 are required")
+		return 2
+	}
+	if b1Trim == b2Trim {
+		fmt.Fprintln(stderr, "error: --b1 and --b2 must be distinct branches")
 		return 2
 	}
 
@@ -504,8 +521,8 @@ func runCompose(ctx context.Context, args []string, shared sharedFlags, getenv f
 
 	resp, err := cli.Compose(compCtx, client.ComposeRequest{
 		RepoDir:        repoDir,
-		Branch1:        b1,
-		Branch2:        b2,
+		Branch1:        b1Trim,
+		Branch2:        b2Trim,
 		MergedBranchID: strings.TrimSpace(outID),
 	})
 	if err != nil {

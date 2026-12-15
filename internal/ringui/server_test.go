@@ -488,6 +488,14 @@ func TestRingUIRaceComposeBranches(t *testing.T) {
 		t.Fatalf("POST /api/compose conflict expected 409, got %d body=%s", rec.Code, rec.Body.String())
 	}
 
+	sameBranchReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/compose", strings.NewReader(`{"repo_dir":"/r","branch_1":"b1","branch_2":"b1"}`))
+	sameBranchReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, sameBranchReq)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "distinct") {
+		t.Fatalf("POST /api/compose same branch expected 400, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
 	// 5. Embedded app.js includes Day 3 endpoints and zero innerHTML.
 	appReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/app.js", nil)
 	rec = httptest.NewRecorder()

@@ -25,47 +25,40 @@ make check
 | `--token` | `BOLE_TOKEN` | Bearer token |
 | `--token-file` | `BOLE_TOKEN_FILE` | Path to file containing bearer token |
 
-## Usage
+## Dogfooding Workflow
 
-Check connectivity, kernel architecture, and enrolled Rings:
+1. Check connectivity, kernel architecture, and enrolled Rings:
 
 ```bash
 aion-sandbox status
 ```
 
-Run a sandboxed command with clean-room Judge verification:
+2. Run a sandboxed command or an N-way parallel Race (Mode A: distinct `--cmd`, Mode B: `--count 1..8`):
 
 ```bash
 aion-sandbox run --repo /path/to/repo --rule "go test ./..." -- sh -c "echo ok > out.txt"
-```
-
-Run an N-way parallel Race across competing branches (Mode A: distinct `--cmd`, Mode B: `--count N`):
-
-```bash
-aion-sandbox race --repo /path/to/repo --rule "go test ./..." --cmd "b1=echo v1 > a.txt" --cmd "b2=echo v2 > a.txt" --keep-all --freeze
+aion-sandbox race --repo /path/to/repo --rule "go test ./..." --cmd "b1=echo v1 > a.txt" --cmd "b2=echo v2 > b.txt" --keep-all --freeze
 aion-sandbox race --repo /path/to/repo --rule "go test ./..." --count 3 --keep-all -- sh -c "echo ok > out.txt"
 ```
 
-Compose two orthogonal verified branches (`P1 ⊕ P2`):
-
-```bash
-aion-sandbox compose --repo /path/to/repo --b1 branch-1 --b2 branch-2 [--out merged-id]
-```
-
-Inspect live/recent branch execution phases and Gate LLM proxy URL:
+3. Inspect live/recent branch phases (`branches`), pending verified candidates (`pending`), and digest-verified diffs (`diff`):
 
 ```bash
 aion-sandbox branches --repo /path/to/repo [--json]
+aion-sandbox pending --repo /path/to/repo [--json]
+aion-sandbox diff --repo /path/to/repo --branch b1 [--max-bytes 65536] [--json]
 ```
 
-Inspect a digest-verified unified diff for a pending branch:
+4. Optionally compose two orthogonal verified branches (`P1 ⊕ P2`):
 
 ```bash
-aion-sandbox diff --repo /path/to/repo --branch branch-1 [--max-bytes 65536] [--json]
+aion-sandbox compose --repo /path/to/repo --b1 b1 --b2 b2 [--out merged-id]
 ```
 
-Start the local Secure Context Ring UI (`127.0.0.1` only):
+5. Review and seal with the Sovereign Ring UI (`127.0.0.1` only), or discard a rejected candidate (`discard`), then inspect the ledger (`log`):
 
 ```bash
 aion-sandbox ring --listen 127.0.0.1:49990
+aion-sandbox discard --repo /path/to/repo --branch b2 --reason "superseded"
+aion-sandbox log --repo /path/to/repo [--limit 20] [--json]
 ```

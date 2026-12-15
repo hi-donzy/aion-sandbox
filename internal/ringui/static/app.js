@@ -715,7 +715,7 @@ function renderRingSelect(rings) {
   if (browserRingID && !seen.has(browserRingID)) {
     const opt = document.createElement("option");
     opt.value = browserRingID;
-    opt.textContent = `${browserRingID} (browser · unenrolled)`;
+    opt.textContent = `${browserRingID} (browser · not enrolled)`;
     els.raceRingSelect.appendChild(opt);
   }
 
@@ -880,6 +880,11 @@ async function handleRaceSubmit(e) {
     showBanner("Enroll or select a Ring Identity first", "err");
     return;
   }
+  const isEnrolled = state.enrolledRings.some((r) => r.ring_id === ringID);
+  if (!isEnrolled) {
+    showBanner("Selected Ring is not enrolled on boled — click Enroll Ring first", "err");
+    return;
+  }
 
   const lines = els.raceCandidates.value
     .split("\n")
@@ -910,7 +915,11 @@ async function handleRaceSubmit(e) {
       return;
     }
     const parsedCount = Number.parseInt(els.raceCount.value, 10);
-    count = Number.isFinite(parsedCount) ? Math.min(4, Math.max(1, parsedCount)) : 2;
+    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 8) {
+      showBanner("Parallel count must be between 1 and 8", "err");
+      return;
+    }
+    count = parsedCount;
     candidates = [{ command: singleCmd }];
   }
 

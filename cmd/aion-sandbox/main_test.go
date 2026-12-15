@@ -492,6 +492,15 @@ func TestCLIRaceComposeBranches(t *testing.T) {
 		t.Fatalf("expected exit 2 for mutually exclusive --cmd and positional cmd, got %d", code)
 	}
 
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "true", "--count", "3", "--cmd", "b1=echo 1",
+	}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "--count and --cmd are mutually exclusive") {
+		t.Fatalf("expected exit 2 for --count + --cmd, got code=%d err=%q", code, errBuf.String())
+	}
+
 	// 5. Compose verified.
 	out.Reset()
 	errBuf.Reset()
@@ -514,6 +523,14 @@ func TestCLIRaceComposeBranches(t *testing.T) {
 	code = runCLI(context.Background(), []string{"compose", "--repo", "/repo", "--b1", "conflict", "--b2", "b2"}, getenv, &out, &errBuf)
 	if code != 1 || !strings.Contains(errBuf.String(), "409") {
 		t.Fatalf("compose 409 expected exit 1: code=%d err=%q", code, errBuf.String())
+	}
+
+	// 7b. Compose b1 == b2 rejected client-side with exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"compose", "--repo", "/repo", "--b1", "b1", "--b2", "b1"}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "distinct") {
+		t.Fatalf("compose b1 == b2 expected exit 2: code=%d err=%q", code, errBuf.String())
 	}
 
 	// 8. Branches table & JSON.

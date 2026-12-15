@@ -300,10 +300,18 @@ func (s *Server) handleCompose(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Branch1) == "" || strings.TrimSpace(req.Branch2) == "" {
+	b1 := strings.TrimSpace(req.Branch1)
+	b2 := strings.TrimSpace(req.Branch2)
+	if b1 == "" || b2 == "" {
 		writeJSONError(w, http.StatusBadRequest, "branch_1 and branch_2 are required")
 		return
 	}
+	if b1 == b2 {
+		writeJSONError(w, http.StatusBadRequest, "branch_1 and branch_2 must be distinct")
+		return
+	}
+	req.Branch1 = b1
+	req.Branch2 = b2
 	res, err := s.client.Compose(r.Context(), req)
 	if err != nil {
 		writeProxyError(w, err)
