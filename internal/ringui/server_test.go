@@ -26,7 +26,7 @@ func TestValidateLoopbackListen(t *testing.T) {
 		}
 	}
 
-	invalid := []string{"", ":49990", "0.0.0.0:49990", "192.168.1.5:49990", "example.com:49990"}
+	invalid := []string{"", ":49990", "0.0.0.0:49990", "192.0.2.5:49990", "example.com:49990"}
 	for _, addr := range invalid {
 		if err := ringui.ValidateLoopbackListen(addr); err == nil {
 			t.Errorf("expected %q to be rejected", addr)

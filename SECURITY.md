@@ -8,7 +8,7 @@
 - Remote `https://` connections require an explicit PEM CA certificate (`--ca-cert` / `BOLE_CA_CERT`).
 - TLS 1.3 (`tls.VersionTLS13`) is enforced as the minimum version.
 - Trust is pinned exclusively to the supplied CA pool (`x509.NewCertPool()`); `x509.SystemCertPool` is never loaded and `InsecureSkipVerify` is never used.
-- HTTP redirects are disabled (`CheckRedirect` returns an error) to prevent credential or host-pinning bypasses.
+- HTTP redirects are disabled (`CheckRedirect` returns `http.ErrUseLastResponse`) so redirects are never followed and non-2xx responses fail closed as `*APIError`, preventing credential or host-pinning bypasses.
 - Plaintext `http://` is permitted only for loopback addresses (`127.0.0.1`, `::1`, `localhost`).
 
 ### 2. Sovereign Ring Key Separation (`sk_Ring`)
@@ -18,12 +18,13 @@
 ### 3. Local Ring UI BFF Hardening
 - The `aion-sandbox ring` HTTP server binds strictly to loopback addresses (`127.0.0.1`, `::1`, `localhost`).
 - All mutating `POST /api/*` routes enforce an exact same-origin `Origin` header check (`http://<Host>`).
-- Responses set a strict `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'none'`, `form-action 'none'`).
+- Responses set a strict `Content-Security-Policy` (`default-src 'self'`, `script-src 'self'`, `style-src 'self'`, `connect-src 'self'`, `frame-ancestors 'none'`, `base-uri 'none'`, `form-action 'self'`).
 - The embedded frontend renders untrusted data exclusively via `textContent` and DOM APIs (zero `innerHTML`).
 
-### 4. Fail-Closed Client-Side Digest Verification
-- Before unlocking **Sign & Collapse** in the Ring UI, the client recomputes SHA-256 over the fetched unified diff and verifies `diff_digest` against the server-reported digest.
-- Both `base` and `proposal_digest` must be present and verified before the collapse action is enabled. Any mismatch or truncation locks signing and surfaces an explicit error.
+### 4. Fail-Closed Digest & Proof Verification
+- `boled` cryptographically verifies `diff_digest` and `base` on `GET /v2/diff`.
+- Before unlocking **Sign & Collapse** in the Ring UI, the browser UI strictly matches the returned `branch_id`, `revision`, `base`, `diff_digest`, and `proposal_digest` against the Judge-signed proof.
+- Both `base` and `proposal_digest` must be present and verified before the collapse action is enabled; any mismatch, missing field, or truncation locks signing and surfaces an explicit error.
 
 ## Reporting a Vulnerability
 
