@@ -39,6 +39,25 @@ Run a sandboxed command with clean-room Judge verification:
 aion-sandbox run --repo /path/to/repo --rule "go test ./..." -- sh -c "echo ok > out.txt"
 ```
 
+Run an N-way parallel Race across competing branches (Mode A: distinct `--cmd`, Mode B: `--count N`):
+
+```bash
+aion-sandbox race --repo /path/to/repo --rule "go test ./..." --cmd "b1=echo v1 > a.txt" --cmd "b2=echo v2 > a.txt" --keep-all --freeze
+aion-sandbox race --repo /path/to/repo --rule "go test ./..." --count 3 --keep-all -- sh -c "echo ok > out.txt"
+```
+
+Compose two orthogonal verified branches (`P1 ⊕ P2`):
+
+```bash
+aion-sandbox compose --repo /path/to/repo --b1 branch-1 --b2 branch-2 [--out merged-id]
+```
+
+Inspect live/recent branch execution phases and Gate LLM proxy URL:
+
+```bash
+aion-sandbox branches --repo /path/to/repo [--json]
+```
+
 Inspect a digest-verified unified diff for a pending branch:
 
 ```bash

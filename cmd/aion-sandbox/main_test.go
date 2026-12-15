@@ -356,3 +356,180 @@ func TestCLIDiff(t *testing.T) {
 		t.Fatalf("expected exit 1 with 409 error, got code=%d stderr=%q", code, errBuf.String())
 	}
 }
+
+func TestCLIRaceComposeBranches(t *testing.T) {
+	var lastRace client.RaceAPIPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto", DeviceLabel: "dev"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/branches":
+			_ = json.NewEncoder(w).Encode(client.BranchesResponse{
+				Revision: "r4",
+				Base:     "base-123",
+				GateURL:  "http://127.0.0.1:49984",
+				Branches: []client.BranchProgress{
+					{BranchID: "b1", Phase: "running", Driver: "pivot-container", DurationMS: 450, FilesChanged: 1, TaintLevel: 0},
+					{BranchID: "b2", Phase: "pruned", Driver: "pivot-container", DurationMS: 300, ScarReason: "test failed"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			if err := json.NewDecoder(r.Body).Decode(&lastRace); err != nil {
+				t.Fatalf("decode race: %v", err)
+			}
+			if lastRace.Race.Goal.Rules.Command == "fail-all" {
+				_ = json.NewEncoder(w).Encode(client.RaceResult{
+					GoalID:      "g-fail",
+					JudgeMode:   "auto",
+					PrunedCount: 2,
+					Outcomes: []client.BranchOutcome{
+						{BranchID: "b1", Driver: "pivot-container", Status: "pruned", DurationMS: 50, ScarReason: "exit 1"},
+					},
+					DurationMS: 60,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "g-ok",
+				JudgeMode:      "human",
+				WinnerBranchID: "b1",
+				WinnerFrozen:   true,
+				Survivors: []client.SurvivorCandidate{
+					{BranchID: "b1", Driver: "pivot-container", DurationMS: 80, Frozen: true},
+				},
+				Outcomes: []client.BranchOutcome{
+					{BranchID: "b1", Driver: "pivot-container", Status: "survivor", DurationMS: 80},
+				},
+				DurationMS: 90,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/compose":
+			var req client.ComposeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode compose: %v", err)
+			}
+			switch req.Branch1 {
+			case "conflict":
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "non-orthogonal overlap"})
+			case "pruned":
+				_ = json.NewEncoder(w).Encode(client.ComposeResponse{
+					Status: "pruned",
+					Scar:   &client.Scar{Reason: "residual > 0", DiffDigest: "dd-bad"},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(client.ComposeResponse{
+					Status:   "verified",
+					BranchID: "compose-12",
+					Proof: &client.JudgeProof{
+						Base:           "base-123",
+						ProposalDigest: "prop-12",
+						DiffDigest:     "diff-12",
+						Brief:          client.JudgeBrief{FilesChanged: []string{"a.go", "b.go"}, TaintLevel: 0},
+					},
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	getenv := func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return srv.URL
+		}
+		return ""
+	}
+
+	// 1. Race Mode A (--cmd repeatable).
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "go test ./...",
+		"--cmd", "b1=echo 1", "--cmd", "b2=echo 2", "--keep-all", "--freeze",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("race Mode A expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastRace.Race.Goal.IssuedByRing != "ring-auto" || len(lastRace.Race.Candidates) != 2 || !lastRace.Race.KeepAllSurvivors || !lastRace.Race.FreezeWinner {
+		t.Fatalf("unexpected Mode A race payload: %+v", lastRace)
+	}
+	if !strings.Contains(out.String(), "winner:       b1 (frozen=true)") {
+		t.Fatalf("unexpected race output:\n%s", out.String())
+	}
+
+	// 2. Race Mode B (--count N -- <cmd...>).
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "go test ./...", "--count", "3", "--", "sh", "-c", "echo 'hi'",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("race Mode B expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastRace.Race.Count != 3 || len(lastRace.Race.Candidates) != 1 || lastRace.Race.Candidates[0].Command != `sh -c 'echo '\''hi'\'''` {
+		t.Fatalf("unexpected Mode B race payload: %+v", lastRace)
+	}
+
+	// 3. Race with 0 survivors exits non-zero.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "fail-all", "--", "false",
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("expected exit 1 when 0 survivors pass, got %d", code)
+	}
+
+	// 4. Race mutually exclusive flags return exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "true", "--cmd", "b1=echo 1", "--", "echo", "2",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("expected exit 2 for mutually exclusive --cmd and positional cmd, got %d", code)
+	}
+
+	// 5. Compose verified.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"compose", "--repo", "/repo", "--b1", "b1", "--b2", "b2", "--out", "compose-12"}, getenv, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "branch:          compose-12") {
+		t.Fatalf("compose verified failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	// 6. Compose pruned -> exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"compose", "--repo", "/repo", "--b1", "pruned", "--b2", "b2"}, getenv, &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "residual > 0") {
+		t.Fatalf("compose pruned expected exit 1: code=%d err=%q", code, errBuf.String())
+	}
+
+	// 7. Compose 409 conflict -> exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"compose", "--repo", "/repo", "--b1", "conflict", "--b2", "b2"}, getenv, &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "409") {
+		t.Fatalf("compose 409 expected exit 1: code=%d err=%q", code, errBuf.String())
+	}
+
+	// 8. Branches table & JSON.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"branches", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "gate_url: http://127.0.0.1:49984") || !strings.Contains(out.String(), "pivot-container") {
+		t.Fatalf("branches failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"branches", "--repo", "/repo", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("branches --json failed: code=%d err=%q", code, errBuf.String())
+	}
+	var br client.BranchesResponse
+	if err := json.Unmarshal(out.Bytes(), &br); err != nil || br.Revision != "r4" || len(br.Branches) != 2 {
+		t.Fatalf("unexpected branches --json output: err=%v br=%+v", err, br)
+	}
+}

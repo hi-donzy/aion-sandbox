@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	"github.com/hi-donzy/aion-sandbox/internal/client"
@@ -93,6 +94,12 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runStatus(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "run":
 		return runEvolve(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "race":
+		return runRace(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "compose":
+		return runCompose(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "branches":
+		return runBranches(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "diff":
 		return runDiff(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "ring":
@@ -113,6 +120,9 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "Subcommands:")
 	fmt.Fprintln(w, "  status    Verify pinned TLS 1.3 connectivity and print boled status")
 	fmt.Fprintln(w, "  run       Execute a zero-credential sandboxed run via /v2/evolve")
+	fmt.Fprintln(w, "  race      Execute N competing branches in parallel via /v2/race")
+	fmt.Fprintln(w, "  compose   Merge two orthogonal verified branches via /v2/compose")
+	fmt.Fprintln(w, "  branches  List live/recent branch execution phases via /v2/branches")
 	fmt.Fprintln(w, "  diff      Fetch digest-verified unified diff for a pending branch")
 	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
 	fmt.Fprintln(w, "  version   Print version information")
@@ -274,6 +284,328 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		fmt.Fprintf(stderr, "box_output:\n%s\n", strings.TrimSpace(resp.Output))
 	}
 	return 1
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(val string) error {
+	*s = append(*s, val)
+	return nil
+}
+
+func runRace(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		ruleCmd string
+		count   int
+		cmdSpec stringSliceFlag
+		keepAll bool
+		freeze  bool
+		ringID  string
+		timeout time.Duration
+		jsonOut bool
+	)
+	ringID = strings.TrimSpace(getenv("BOLE_RING_ID"))
+	fs := flag.NewFlagSet("race", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&ruleCmd, "rule", "", "clean-room Judge verification command")
+	fs.IntVar(&count, "count", 2, "number of parallel branches (1..8) when using -- <cmd...>")
+	fs.Var(&cmdSpec, "cmd", "competing candidate in <branch=command> format (repeatable)")
+	fs.BoolVar(&keepAll, "keep-all", false, "keep all clean-room survivors for Human Judge comparison")
+	fs.BoolVar(&freeze, "freeze", false, "freeze surviving box(es) immediately")
+	fs.StringVar(&ringID, "ring-id", ringID, "enrolled Ring ID (env: BOLE_RING_ID)")
+	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "wall-clock timeout for race")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if strings.TrimSpace(repoDir) == "" || strings.TrimSpace(ruleCmd) == "" {
+		fmt.Fprintln(stderr, "error: --repo and --rule are required")
+		return 2
+	}
+
+	positional := fs.Args()
+	if len(cmdSpec) > 0 && len(positional) > 0 {
+		fmt.Fprintln(stderr, "error: --cmd and positional -- <cmd...> are mutually exclusive")
+		return 2
+	}
+
+	var candidates []client.RaceCandidate
+	var reqCount int
+	if len(cmdSpec) > 0 {
+		for _, spec := range cmdSpec {
+			branch, cmd, ok := strings.Cut(spec, "=")
+			branch = strings.TrimSpace(branch)
+			cmd = strings.TrimSpace(cmd)
+			if !ok || branch == "" || cmd == "" {
+				fmt.Fprintf(stderr, "error: invalid --cmd %q (expected <branch=command>)\n", spec)
+				return 2
+			}
+			candidates = append(candidates, client.RaceCandidate{
+				BranchID: branch,
+				Command:  cmd,
+			})
+		}
+	} else {
+		singleCmd := formatAgentCommand(positional)
+		if singleCmd == "" {
+			fmt.Fprintln(stderr, "error: either --cmd <branch=command> or -- <cmd...> is required")
+			return 2
+		}
+		if count < 1 || count > 8 {
+			fmt.Fprintln(stderr, "error: --count must be between 1 and 8")
+			return 2
+		}
+		candidates = []client.RaceCandidate{{Command: singleCmd}}
+		reqCount = count
+	}
+
+	cli, err := shared.newClient(timeout + 15*time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	resolvedRingID, err := resolveRingID(runCtx, cli, ringID)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	quota := client.DefaultQuota()
+	quota.MaxWallTime = timeout
+
+	res, err := cli.Race(runCtx, client.RaceAPIPayload{
+		RepoDir: repoDir,
+		Race: client.RaceRequest{
+			Goal: client.Goal{
+				Objective: "aion-sandbox CLI race",
+				Rules: client.RuleSuite{
+					ID:      "cli-race-rule",
+					Command: ruleCmd,
+				},
+				Quota:        quota,
+				IssuedByRing: resolvedRingID,
+				IssuedAt:     time.Now().UTC(),
+			},
+			Candidates:       candidates,
+			Count:            reqCount,
+			KeepAllSurvivors: keepAll,
+			FreezeWinner:     freeze,
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: race failed: %v\n", err)
+		return 1
+	}
+
+	passed := res.WinnerBranchID != "" || len(res.Survivors) > 0
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(res); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		if !passed {
+			return 1
+		}
+		return 0
+	}
+
+	winner := res.WinnerBranchID
+	if winner == "" {
+		winner = "none"
+	}
+	fmt.Fprintf(stdout, "goal_id:      %s\n", res.GoalID)
+	fmt.Fprintf(stdout, "judge_mode:   %s\n", res.JudgeMode)
+	fmt.Fprintf(stdout, "winner:       %s (frozen=%v)\n", winner, res.WinnerFrozen)
+	fmt.Fprintf(stdout, "pruned_count: %d\n", res.PrunedCount)
+	fmt.Fprintf(stdout, "duration_ms:  %d\n", res.DurationMS)
+	if len(res.Survivors) > 0 {
+		names := make([]string, 0, len(res.Survivors))
+		for _, s := range res.Survivors {
+			names = append(names, s.BranchID)
+		}
+		fmt.Fprintf(stdout, "survivors:    %s\n", strings.Join(names, ", "))
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "\nBRANCH\tSTATUS\tDRIVER\tDURATION_MS\tSCAR_REASON")
+	for _, o := range res.Outcomes {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%s\n", o.BranchID, o.Status, o.Driver, o.DurationMS, o.ScarReason)
+	}
+	_ = tw.Flush()
+
+	if !passed {
+		return 1
+	}
+	return 0
+}
+
+func runCompose(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		b1      string
+		b2      string
+		outID   string
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("compose", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&b1, "b1", "", "first verified candidate branch ID")
+	fs.StringVar(&b2, "b2", "", "second verified candidate branch ID")
+	fs.StringVar(&outID, "out", "", "optional merged branch ID")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	if strings.TrimSpace(b1) == "" || strings.TrimSpace(b2) == "" {
+		fmt.Fprintln(stderr, "error: --b1 and --b2 are required")
+		return 2
+	}
+
+	cli, err := shared.newClient(60 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	compCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	resp, err := cli.Compose(compCtx, client.ComposeRequest{
+		RepoDir:        repoDir,
+		Branch1:        b1,
+		Branch2:        b2,
+		MergedBranchID: strings.TrimSpace(outID),
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: compose failed: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		if resp.Status != "verified" {
+			return 1
+		}
+		return 0
+	}
+
+	if resp.Status == "verified" && resp.Proof != nil {
+		p := resp.Proof
+		fmt.Fprintf(stdout, "status:          %s\n", resp.Status)
+		fmt.Fprintf(stdout, "branch:          %s\n", resp.BranchID)
+		fmt.Fprintf(stdout, "base:            %s\n", p.Base)
+		fmt.Fprintf(stdout, "proposal_digest: %s\n", p.ProposalDigest)
+		fmt.Fprintf(stdout, "diff_digest:     %s\n", p.DiffDigest)
+		fmt.Fprintf(stdout, "files_changed:   %s\n", strings.Join(p.Brief.FilesChanged, ", "))
+		fmt.Fprintf(stdout, "taint_level:     %d\n", p.Brief.TaintLevel)
+		if strings.TrimSpace(p.ProbeOutput) != "" {
+			fmt.Fprintf(stdout, "probe_output:\n%s\n", strings.TrimSpace(p.ProbeOutput))
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stderr, "status:          %s\n", resp.Status)
+	if resp.Scar != nil {
+		fmt.Fprintf(stderr, "scar_reason:     %s\n", resp.Scar.Reason)
+		fmt.Fprintf(stderr, "scar_diff:       %s\n", resp.Scar.DiffDigest)
+		if strings.TrimSpace(resp.Scar.Output) != "" {
+			fmt.Fprintf(stderr, "scar_output:\n%s\n", strings.TrimSpace(resp.Scar.Output))
+		}
+	}
+	return 1
+}
+
+func runBranches(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		jsonOut bool
+	)
+	fs := flag.NewFlagSet("branches", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	cli, err := shared.newClient(30 * time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	brCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	resp, err := cli.Branches(brCtx, repoDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: branches failed: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		return 0
+	}
+
+	gate := strings.TrimSpace(resp.GateURL)
+	if gate == "" {
+		gate = "disabled"
+	}
+	fmt.Fprintf(stdout, "revision: %s\n", resp.Revision)
+	fmt.Fprintf(stdout, "base:     %s\n", resp.Base)
+	fmt.Fprintf(stdout, "gate_url: %s\n", gate)
+
+	if len(resp.Branches) == 0 {
+		fmt.Fprintln(stdout, "branches: none")
+		return 0
+	}
+
+	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
+	fmt.Fprintln(tw, "\nBRANCH_ID\tPHASE\tDRIVER\tDURATION_MS\tFILES_CHANGED\tTAINT_LEVEL\tSCAR_REASON")
+	for _, b := range resp.Branches {
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%d\t%d\t%d\t%s\n",
+			b.BranchID, b.Phase, b.Driver, b.DurationMS, b.FilesChanged, b.TaintLevel, b.ScarReason)
+	}
+	_ = tw.Flush()
+	return 0
 }
 
 func runDiff(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
