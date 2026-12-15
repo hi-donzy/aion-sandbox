@@ -309,3 +309,42 @@ func (c *Client) Diff(ctx context.Context, repoDir, branch string, maxBytes int)
 	}
 	return &out, nil
 }
+
+// Branches queries GET /v2/branches.
+func (c *Client) Branches(ctx context.Context, repoDir string) (*BranchesResponse, error) {
+	path := "/v2/branches"
+	if repoDir != "" {
+		path += "?repoDir=" + url.QueryEscape(repoDir)
+	}
+	var out BranchesResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Race submits POST /v2/race.
+func (c *Client) Race(ctx context.Context, req RaceAPIPayload) (*RaceResult, error) {
+	if len(req.Race.Candidates) == 0 {
+		return nil, errors.New("client: race requires at least one candidate")
+	}
+	var out RaceResult
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/race", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Compose submits POST /v2/compose.
+func (c *Client) Compose(ctx context.Context, req ComposeRequest) (*ComposeResponse, error) {
+	req.Branch1 = strings.TrimSpace(req.Branch1)
+	req.Branch2 = strings.TrimSpace(req.Branch2)
+	if req.Branch1 == "" || req.Branch2 == "" {
+		return nil, errors.New("client: branch_1 and branch_2 are required")
+	}
+	var out ComposeResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/compose", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

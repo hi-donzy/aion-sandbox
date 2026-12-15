@@ -364,3 +364,165 @@ func TestClientDiff(t *testing.T) {
 		}
 	}
 }
+
+func TestClientBranchesRaceCompose(t *testing.T) {
+	var hitCompose int
+	var hitRace int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/branches":
+			if got := r.URL.Query().Get("repoDir"); got != "/repo/path" {
+				t.Errorf("unexpected repoDir: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(client.BranchesResponse{
+				Revision: "r3",
+				Base:     "base-sha",
+				GateURL:  "http://127.0.0.1:49984",
+				Branches: []client.BranchProgress{
+					{
+						BranchID:     "race-1",
+						GoalID:       "goal-1",
+						Driver:       "pivot-container",
+						Phase:        "running",
+						Base:         "base-sha",
+						DurationMS:   1000,
+						TaintLevel:   0,
+						FilesChanged: 2,
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			hitRace++
+			var payload client.RaceAPIPayload
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+				t.Fatalf("decode race payload: %v", err)
+			}
+			if payload.RepoDir != "/repo/path" || len(payload.Race.Candidates) != 2 {
+				t.Fatalf("unexpected race payload: %+v", payload)
+			}
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "goal-1",
+				JudgeMode:      "human",
+				WinnerBranchID: "b1",
+				Survivors: []client.SurvivorCandidate{
+					{BranchID: "b1", Driver: "pivot-container", DurationMS: 120, Frozen: true, FreezeMS: 42},
+					{BranchID: "b2", Driver: "pivot-container", DurationMS: 140, Frozen: true, FreezeMS: 44},
+				},
+				Outcomes: []client.BranchOutcome{
+					{BranchID: "b1", Driver: "pivot-container", Status: "survivor", DurationMS: 120},
+					{BranchID: "b2", Driver: "pivot-container", Status: "survivor", DurationMS: 140},
+				},
+				DurationMS: 150,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/compose":
+			hitCompose++
+			var req client.ComposeRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Fatalf("decode compose payload: %v", err)
+			}
+			if req.Branch1 == "overlap-1" {
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "non-orthogonal write sets overlap on main.go"})
+				return
+			}
+			if req.Branch1 == "pruned-1" {
+				_ = json.NewEncoder(w).Encode(client.ComposeResponse{
+					Status: "pruned",
+					Scar:   &client.Scar{Reason: "judge residual failed"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.ComposeResponse{
+				Status:   "verified",
+				BranchID: "compose-abcd",
+				Proof: &client.JudgeProof{
+					JudgeID:        "judge-1",
+					ProposalDigest: "prop-sha",
+					DiffDigest:     "diff-sha",
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Branches
+	br, err := cli.Branches(ctx, "/repo/path")
+	if err != nil {
+		t.Fatalf("Branches: %v", err)
+	}
+	if br.Revision != "r3" || br.GateURL != "http://127.0.0.1:49984" || len(br.Branches) != 1 || br.Branches[0].Phase != "running" {
+		t.Fatalf("unexpected BranchesResponse: %+v", br)
+	}
+
+	// Race validation: empty candidates fails closed without hitting server.
+	if _, err := cli.Race(ctx, client.RaceAPIPayload{RepoDir: "/repo/path"}); err == nil {
+		t.Fatal("expected error for empty race candidates")
+	}
+	if hitRace != 0 {
+		t.Fatalf("expected 0 race server hits, got %d", hitRace)
+	}
+
+	// Valid Race
+	raceRes, err := cli.Race(ctx, client.RaceAPIPayload{
+		RepoDir: "/repo/path",
+		Race: client.RaceRequest{
+			Goal: client.Goal{ID: "goal-1"},
+			Candidates: []client.RaceCandidate{
+				{BranchID: "b1", Command: "echo 1"},
+				{BranchID: "b2", Command: "echo 2"},
+			},
+			KeepAllSurvivors: true,
+			FreezeWinner:     true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("Race: %v", err)
+	}
+	if raceRes.JudgeMode != "human" || len(raceRes.Survivors) != 2 || raceRes.WinnerBranchID != "b1" {
+		t.Fatalf("unexpected RaceResult: %+v", raceRes)
+	}
+
+	// Compose validation: empty branch_1 or branch_2 fails closed client-side.
+	if _, err := cli.Compose(ctx, client.ComposeRequest{Branch1: "  ", Branch2: "b2"}); err == nil {
+		t.Fatal("expected error for empty branch_1")
+	}
+	if _, err := cli.Compose(ctx, client.ComposeRequest{Branch1: "b1", Branch2: ""}); err == nil {
+		t.Fatal("expected error for empty branch_2")
+	}
+	if hitCompose != 0 {
+		t.Fatalf("expected 0 compose server hits on invalid input, got %d", hitCompose)
+	}
+
+	// Valid Compose
+	compRes, err := cli.Compose(ctx, client.ComposeRequest{RepoDir: "/repo/path", Branch1: "b1", Branch2: "b2"})
+	if err != nil {
+		t.Fatalf("Compose verified: %v", err)
+	}
+	if compRes.Status != "verified" || compRes.BranchID != "compose-abcd" || compRes.Proof == nil {
+		t.Fatalf("unexpected ComposeResponse: %+v", compRes)
+	}
+
+	// Pruned Compose
+	prunedRes, err := cli.Compose(ctx, client.ComposeRequest{RepoDir: "/repo/path", Branch1: "pruned-1", Branch2: "b2"})
+	if err != nil {
+		t.Fatalf("Compose pruned: %v", err)
+	}
+	if prunedRes.Status != "pruned" || prunedRes.Scar == nil {
+		t.Fatalf("unexpected pruned ComposeResponse: %+v", prunedRes)
+	}
+
+	// 409 Conflict Compose
+	_, err = cli.Compose(ctx, client.ComposeRequest{RepoDir: "/repo/path", Branch1: "overlap-1", Branch2: "b2"})
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 APIError, got %v", err)
+	}
+}

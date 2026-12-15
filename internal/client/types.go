@@ -28,6 +28,7 @@ type ArchitectureResponse struct {
 	JudgeID        string   `json:"judgeID"`
 	BaseState      string   `json:"baseState"`
 	LogEntries     int      `json:"logEntries"`
+	GateURL        string   `json:"gate_url,omitempty"`
 }
 
 // RingIdentity is the public key identity enrolled with boled (never contains private key).
@@ -257,6 +258,104 @@ type DiffResponse struct {
 	TotalDeletions int            `json:"total_deletions"`
 	Truncated      bool           `json:"truncated"`
 	Files          []FileDiffView `json:"files"`
+}
+
+// BranchProgress mirrors live or recent branch execution state from GET /v2/branches.
+type BranchProgress struct {
+	BranchID     string    `json:"branch_id"`
+	GoalID       string    `json:"goal_id,omitempty"`
+	Driver       string    `json:"driver,omitempty"`
+	Phase        string    `json:"phase"`
+	Base         string    `json:"base,omitempty"`
+	StartedAt    time.Time `json:"started_at"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	DurationMS   int64     `json:"duration_ms"`
+	ScarReason   string    `json:"scar_reason,omitempty"`
+	TaintLevel   int       `json:"taint_level"`
+	FilesChanged int       `json:"files_changed"`
+}
+
+// BranchesResponse mirrors GET /v2/branches from boled.
+type BranchesResponse struct {
+	Revision string           `json:"revision"`
+	Base     string           `json:"base"`
+	GateURL  string           `json:"gate_url,omitempty"`
+	Branches []BranchProgress `json:"branches"`
+}
+
+// RaceCandidate defines one parallel world branch in an N-way speculative race.
+type RaceCandidate struct {
+	BranchID  string `json:"branch_id"`
+	ImageName string `json:"image_name,omitempty"`
+	Command   string `json:"command"`
+}
+
+// RaceRequest dispatches N competing branches from the same Base in parallel.
+type RaceRequest struct {
+	Goal             Goal            `json:"goal"`
+	Candidates       []RaceCandidate `json:"candidates"`
+	Count            int             `json:"count,omitempty"`
+	KeepAllSurvivors bool            `json:"keep_all_survivors,omitempty"`
+	FreezeWinner     bool            `json:"freeze_winner"`
+}
+
+// RaceAPIPayload is the request body for POST /v2/race.
+type RaceAPIPayload struct {
+	RepoDir string      `json:"repo_dir"`
+	Race    RaceRequest `json:"race"`
+}
+
+// SurvivorCandidate holds one clean-room-verified branch ready for human comparison & Seal.
+type SurvivorCandidate struct {
+	BranchID   string     `json:"branch_id"`
+	Driver     string     `json:"driver"`
+	DurationMS int64      `json:"duration_ms"`
+	Output     string     `json:"output"`
+	Frozen     bool       `json:"frozen"`
+	FreezeMS   int64      `json:"freeze_ms,omitempty"`
+	Proof      JudgeProof `json:"proof"`
+}
+
+// BranchOutcome summarizes what happened to one competing branch during Race.
+type BranchOutcome struct {
+	BranchID   string `json:"branch_id"`
+	Driver     string `json:"driver"`
+	Status     string `json:"status"`
+	DurationMS int64  `json:"duration_ms"`
+	Output     string `json:"output,omitempty"`
+	ScarReason string `json:"scar_reason,omitempty"`
+}
+
+// RaceResult reports the winning Proof (auto mode) or all surviving candidates (human mode).
+type RaceResult struct {
+	GoalID         string              `json:"goal_id"`
+	JudgeMode      string              `json:"judge_mode"`
+	WinnerBranchID string              `json:"winner_branch_id,omitempty"`
+	WinnerFrozen   bool                `json:"winner_frozen"`
+	FreezeMS       int64               `json:"freeze_ms,omitempty"`
+	WinnerProof    *JudgeProof         `json:"winner_proof,omitempty"`
+	Survivors      []SurvivorCandidate `json:"survivors,omitempty"`
+	PrunedCount    int                 `json:"pruned_count"`
+	Outcomes       []BranchOutcome     `json:"outcomes"`
+	DurationMS     int64               `json:"duration_ms"`
+}
+
+// ComposeRequest is the payload for POST /v2/compose.
+type ComposeRequest struct {
+	RepoDir        string    `json:"repo_dir"`
+	Branch1        string    `json:"branch_1"`
+	Branch2        string    `json:"branch_2"`
+	MergedBranchID string    `json:"merged_branch_id,omitempty"`
+	ReadSet1       *[]string `json:"read_set_1,omitempty"`
+	ReadSet2       *[]string `json:"read_set_2,omitempty"`
+}
+
+// ComposeResponse is the payload returned by POST /v2/compose.
+type ComposeResponse struct {
+	Status   string      `json:"status"`
+	BranchID string      `json:"branch_id,omitempty"`
+	Proof    *JudgeProof `json:"proof,omitempty"`
+	Scar     *Scar       `json:"scar,omitempty"`
 }
 
 // APIError represents an HTTP error response from boled.
