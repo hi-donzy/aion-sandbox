@@ -20,7 +20,7 @@ func TestCLIVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "aion-sandbox 0.1.0-dev") {
+	if strings.TrimSpace(out.String()) != "aion-sandbox 0.1.0" {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 }

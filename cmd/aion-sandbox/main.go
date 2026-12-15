@@ -18,7 +18,7 @@ import (
 	"github.com/hi-donzy/aion-sandbox/internal/ringui"
 )
 
-const version = "0.1.0-dev"
+const version = "0.1.0"
 
 type sharedFlags struct {
 	remote    string

@@ -914,12 +914,12 @@ async function handleRaceSubmit(e) {
       showBanner("Provide a Single Command or Multi-Candidate lines", "err");
       return;
     }
-    const parsedCount = Number.parseInt(els.raceCount.value, 10);
-    if (!Number.isFinite(parsedCount) || parsedCount < 1 || parsedCount > 8) {
-      showBanner("Parallel count must be between 1 and 8", "err");
+    const rawCount = els.raceCount.value.trim();
+    if (!/^[1-8]$/.test(rawCount)) {
+      showBanner("Parallel count must be an integer between 1 and 8", "err");
       return;
     }
-    count = parsedCount;
+    count = Number(rawCount);
     candidates = [{ command: singleCmd }];
   }
 
