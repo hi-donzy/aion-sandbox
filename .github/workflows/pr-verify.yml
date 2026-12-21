@@ -1,0 +1,106 @@
+name: PR Verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "Pull request number to verify (fetches the GitHub API diff)"
+        required: false
+        type: string
+      patch_url:
+        description: "Direct URL to a unified diff / git patch"
+        required: false
+        type: string
+      base_ref:
+        description: "Base git ref to diff against when pr_number and patch_url are unset"
+        required: false
+        default: main
+        type: string
+      rule:
+        description: "Clean-room Judge verification command"
+        required: false
+        default: "go test ./..."
+        type: string
+
+  # Opt-in pull_request trigger. Kept commented so forks without repository
+  # secrets (BOLE_REMOTE, BOLE_CA_CERT_PEM, BOLE_TOKEN, BOLE_REPO_DIR,
+  # BOLE_RING_ID) do not fail. Uncomment once secrets are configured.
+  # pull_request:
+  #   types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  pr-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build aion-sandbox
+        run: go build -o bin/aion-sandbox ./cmd/aion-sandbox
+
+      - name: Prepare patch and pinned CA certificate
+        env:
+          BOLE_CA_CERT_PEM: ${{ secrets.BOLE_CA_CERT_PEM }}
+          PR_NUMBER: ${{ inputs.pr_number }}
+          PATCH_URL: ${{ inputs.patch_url }}
+          BASE_REF: ${{ inputs.base_ref }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${BOLE_CA_CERT_PEM:-}" ]; then
+            echo "BOLE_CA_CERT_PEM repository secret is required" >&2
+            exit 1
+          fi
+          printf '%s\n' "$BOLE_CA_CERT_PEM" > "$RUNNER_TEMP/bole-ca.pem"
+
+          PATCH_FILE="$RUNNER_TEMP/pr.patch"
+          if [ -n "${PR_NUMBER:-}" ]; then
+            curl -fsSL \
+              -H "Accept: application/vnd.github.v3.diff" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" \
+              -o "$PATCH_FILE"
+          elif [ -n "${PATCH_URL:-}" ]; then
+            curl -fsSL "$PATCH_URL" -o "$PATCH_FILE"
+          else
+            BASE="${BASE_REF:-main}"
+            git fetch --no-tags origin "$BASE" || true
+            if git rev-parse --verify "origin/${BASE}" >/dev/null 2>&1; then
+              git diff "origin/${BASE}...HEAD" > "$PATCH_FILE"
+            else
+              git diff "${BASE}...HEAD" > "$PATCH_FILE"
+            fi
+          fi
+
+          if [ ! -s "$PATCH_FILE" ]; then
+            echo "No patch content produced for verification" >&2
+            exit 1
+          fi
+
+      - name: Run PR check
+        env:
+          BOLE_REMOTE: ${{ secrets.BOLE_REMOTE }}
+          BOLE_CA_CERT: ${{ runner.temp }}/bole-ca.pem
+          BOLE_TOKEN: ${{ secrets.BOLE_TOKEN }}
+          BOLE_REPO_DIR: ${{ secrets.BOLE_REPO_DIR }}
+          BOLE_RING_ID: ${{ secrets.BOLE_RING_ID }}
+          PR_RULE: ${{ inputs.rule }}
+        run: |
+          set -euo pipefail
+          ./bin/aion-sandbox pr check \
+            --repo "$BOLE_REPO_DIR" \
+            --rule "${PR_RULE:-go test ./...}" \
+            --patch "$RUNNER_TEMP/pr.patch" \
+            --pin-base Makefile \
+            --format markdown | tee -a "$GITHUB_STEP_SUMMARY"
