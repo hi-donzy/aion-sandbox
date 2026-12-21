@@ -92,6 +92,30 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(client.CollapseResponse{NewBase: "base-1"})
 		case r.Method == http.MethodPost && r.URL.Path == "/v2/discard":
 			_ = json.NewEncoder(w).Encode(client.DiscardResponse{Status: "discarded", BranchID: "b1"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/verify":
+			var req client.VerifyRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			switch req.BranchID {
+			case "b1":
+				_ = json.NewEncoder(w).Encode(client.VerifyResponse{
+					Status:   "verified",
+					BranchID: "b1",
+					Proof: &client.JudgeProof{
+						Base:            "base-0",
+						ProposalDigest:  "prop-1",
+						GoalID:          "goal-1",
+						GoalDigest:      "gd-1",
+						RuleSuiteDigest: "rd-1",
+						EvidenceDigest:  "ed-1",
+					},
+				})
+			case "stale":
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "BASE_MOVED"})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown candidate"})
+			}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -251,10 +275,58 @@ func TestRingUISecurityAndProxying(t *testing.T) {
 	if strings.Contains(appJS, "innerHTML") {
 		t.Fatal("app.js must not use innerHTML")
 	}
-	for _, want := range []string{"/api/diff", "DIGEST VERIFIED", "DIGEST MISMATCH", "Discard (Record Scar)"} {
+	for _, want := range []string{"/api/diff", "DIGEST VERIFIED", "DIGEST MISMATCH", "Discard (Record Scar)", "/api/verify", "Re-verify", "goal_digest", "rule_suite_digest", "evidence_digest"} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("embedded app.js missing %q", want)
 		}
+	}
+
+	// 8. POST /api/verify: happy path, CSRF rejection, validation, and 409 forwarding.
+	verifyReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/verify", strings.NewReader(`{"repo_dir":"/r","branch_id":"b1"}`))
+	verifyReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	verifyRec := httptest.NewRecorder()
+	h.ServeHTTP(verifyRec, verifyReq)
+	if verifyRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/verify=%d body=%s", verifyRec.Code, verifyRec.Body.String())
+	}
+	var verifyOut client.VerifyResponse
+	if err := json.Unmarshal(verifyRec.Body.Bytes(), &verifyOut); err != nil {
+		t.Fatalf("decode /api/verify: %v", err)
+	}
+	if verifyOut.Status != "verified" || verifyOut.Proof == nil ||
+		verifyOut.Proof.GoalDigest != "gd-1" || verifyOut.Proof.RuleSuiteDigest != "rd-1" || verifyOut.Proof.EvidenceDigest != "ed-1" {
+		t.Fatalf("unexpected /api/verify payload: %+v", verifyOut)
+	}
+	if strings.Contains(verifyRec.Body.String(), "super-secret-bole-token") {
+		t.Fatal("BOLE_TOKEN leaked in /api/verify response")
+	}
+
+	for _, origin := range []string{"", "https://evil.example", "http://127.0.0.1:9999"} {
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/verify", strings.NewReader(`{"repo_dir":"/r","branch_id":"b1"}`))
+		if origin != "" {
+			r.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("POST /api/verify Origin=%q expected 403, got %d", origin, w.Code)
+		}
+	}
+
+	emptyBranchReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/verify", strings.NewReader(`{"repo_dir":"/r","branch_id":"  "}`))
+	emptyBranchReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	emptyBranchRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyBranchRec, emptyBranchReq)
+	if emptyBranchRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/verify empty branch expected 400, got %d body=%s", emptyBranchRec.Code, emptyBranchRec.Body.String())
+	}
+
+	staleReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/verify", strings.NewReader(`{"repo_dir":"/r","branch_id":"stale"}`))
+	staleReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	staleRec := httptest.NewRecorder()
+	h.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusConflict || !strings.Contains(staleRec.Body.String(), "BASE_MOVED") {
+		t.Fatalf("POST /api/verify stale expected 409 BASE_MOVED, got %d body=%s", staleRec.Code, staleRec.Body.String())
 	}
 }
 

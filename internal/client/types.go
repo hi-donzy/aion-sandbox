@@ -50,6 +50,7 @@ type RuleSuite struct {
 	Command         string   `json:"command"`
 	ExplicitNA      bool     `json:"explicit_na,omitempty"`
 	ProtectedPaths  []string `json:"protected_paths"`
+	PinnedBasePaths []string `json:"pinned_base_paths,omitempty"`
 	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
 }
 
@@ -101,16 +102,20 @@ type JudgeBrief struct {
 
 // JudgeProof is emitted by Judge when clean-room verification passes with 0 residuals.
 type JudgeProof struct {
-	JudgeID        string     `json:"judge_id"`
-	Revision       string     `json:"revision,omitempty"`
-	Base           string     `json:"base"`
-	DiffDigest     string     `json:"diff_digest"`
-	DraftDigest    string     `json:"draft_digest"`
-	ProposalDigest string     `json:"proposal_digest"`
-	Brief          JudgeBrief `json:"brief"`
-	ProbeOutput    string     `json:"probe_output"`
-	SignatureHex   string     `json:"signature_hex"`
-	VerifiedAt     time.Time  `json:"verified_at"`
+	JudgeID         string     `json:"judge_id"`
+	Revision        string     `json:"revision,omitempty"`
+	Base            string     `json:"base"`
+	DiffDigest      string     `json:"diff_digest"`
+	DraftDigest     string     `json:"draft_digest"`
+	ProposalDigest  string     `json:"proposal_digest"`
+	GoalID          string     `json:"goal_id,omitempty"`
+	GoalDigest      string     `json:"goal_digest,omitempty"`
+	RuleSuiteDigest string     `json:"rule_suite_digest,omitempty"`
+	EvidenceDigest  string     `json:"evidence_digest,omitempty"`
+	Brief           JudgeBrief `json:"brief"`
+	ProbeOutput     string     `json:"probe_output"`
+	SignatureHex    string     `json:"signature_hex"`
+	VerifiedAt      time.Time  `json:"verified_at"`
 }
 
 // Scar captures why Judge pruned a failed candidate branch.
@@ -183,6 +188,35 @@ type EvolveResponse struct {
 	Error    string      `json:"error,omitempty"`
 	Proof    *JudgeProof `json:"proof,omitempty"`
 	Scar     *Scar       `json:"scar,omitempty"`
+}
+
+// VerifyRequest is the payload for POST /v2/verify.
+type VerifyRequest struct {
+	RepoDir  string `json:"repo_dir"`
+	BranchID string `json:"branch_id"`
+}
+
+// VerifyResponse is the payload returned by POST /v2/verify.
+type VerifyResponse struct {
+	Status   string      `json:"status"`
+	BranchID string      `json:"branch_id"`
+	Proof    *JudgeProof `json:"proof,omitempty"`
+	Scar     *Scar       `json:"scar,omitempty"`
+}
+
+// GateObserveRequest is the payload for POST /v2/gate/observe.
+type GateObserveRequest struct {
+	RepoDir   string `json:"repo_dir"`
+	BoxID     string `json:"box_id,omitempty"`
+	Connector string `json:"connector"`
+	Target    string `json:"target"`
+}
+
+// GateObserveResponse is the payload returned by POST /v2/gate/observe.
+type GateObserveResponse struct {
+	ProvenanceSHA256 string `json:"provenance_sha256"`
+	TaintWatermark   int    `json:"taint_watermark"`
+	Data             string `json:"data"`
 }
 
 // RingSeal is the Ed25519 signature over canonical aios-ring-seal-v3| payload.

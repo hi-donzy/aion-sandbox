@@ -526,3 +526,201 @@ func TestClientBranchesRaceCompose(t *testing.T) {
 		t.Fatalf("expected 409 APIError, got %v", err)
 	}
 }
+
+func TestClientVerifyAndGateObserve(t *testing.T) {
+	var verifyHits, gateHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/verify":
+			verifyHits++
+			var req client.VerifyRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.RepoDir != "/repo/path" {
+				t.Errorf("unexpected repo_dir: %q", req.RepoDir)
+			}
+			switch req.BranchID {
+			case "branch-ok":
+				_ = json.NewEncoder(w).Encode(client.VerifyResponse{
+					Status:   "verified",
+					BranchID: "branch-ok",
+					Proof: &client.JudgeProof{
+						JudgeID:         "judge-1",
+						Base:            "base-1",
+						ProposalDigest:  "prop-1",
+						GoalID:          "goal-1",
+						GoalDigest:      "goal-digest",
+						RuleSuiteDigest: "rules-digest",
+						EvidenceDigest:  "evidence-digest",
+					},
+				})
+			case "branch-pruned":
+				_ = json.NewEncoder(w).Encode(client.VerifyResponse{
+					Status:   "pruned",
+					BranchID: "branch-pruned",
+					Scar:     &client.Scar{Reason: "clean-room rule failed", DiffDigest: "dd-bad"},
+				})
+			case "branch-stale":
+				w.WriteHeader(http.StatusConflict)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "BASE_MOVED"})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unknown branch"})
+			}
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			gateHits++
+			var req client.GateObserveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.RepoDir != "/repo/path" || req.BoxID != "pr-abcd" || req.Connector != "github" || req.Target != "owner/repo#1" {
+				t.Errorf("unexpected gate observe request: %+v", req)
+			}
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-sha-256",
+				TaintWatermark:   2,
+				Data:             "diff --git a/a.go b/a.go\n",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Empty branch_id fails closed client-side without hitting server.
+	if _, err := cli.Verify(ctx, client.VerifyRequest{RepoDir: "/repo/path", BranchID: "   "}); err == nil {
+		t.Fatal("expected error for empty branch_id")
+	}
+	if verifyHits != 0 {
+		t.Fatalf("expected 0 verify server hits for empty branch_id, got %d", verifyHits)
+	}
+
+	// Verified.
+	verRes, err := cli.Verify(ctx, client.VerifyRequest{RepoDir: "/repo/path", BranchID: "branch-ok"})
+	if err != nil {
+		t.Fatalf("Verify verified: %v", err)
+	}
+	if verRes.Status != "verified" || verRes.BranchID != "branch-ok" || verRes.Proof == nil ||
+		verRes.Proof.GoalDigest != "goal-digest" || verRes.Proof.RuleSuiteDigest != "rules-digest" || verRes.Proof.EvidenceDigest != "evidence-digest" {
+		t.Fatalf("unexpected VerifyResponse: %+v", verRes)
+	}
+
+	// Pruned.
+	prunedRes, err := cli.Verify(ctx, client.VerifyRequest{RepoDir: "/repo/path", BranchID: "branch-pruned"})
+	if err != nil {
+		t.Fatalf("Verify pruned: %v", err)
+	}
+	if prunedRes.Status != "pruned" || prunedRes.Scar == nil || prunedRes.Scar.Reason != "clean-room rule failed" {
+		t.Fatalf("unexpected pruned VerifyResponse: %+v", prunedRes)
+	}
+
+	// 409 Conflict preserved as *APIError.
+	_, err = cli.Verify(ctx, client.VerifyRequest{RepoDir: "/repo/path", BranchID: "branch-stale"})
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusConflict || apiErr.Message != "BASE_MOVED" {
+		t.Fatalf("expected 409 BASE_MOVED APIError, got %v", err)
+	}
+
+	// GateObserve validation fails closed without hitting server.
+	if _, err := cli.GateObserve(ctx, client.GateObserveRequest{RepoDir: "/repo/path", Connector: "  ", Target: "owner/repo#1"}); err == nil {
+		t.Fatal("expected error for empty connector")
+	}
+	if _, err := cli.GateObserve(ctx, client.GateObserveRequest{RepoDir: "/repo/path", Connector: "github", Target: "  "}); err == nil {
+		t.Fatal("expected error for empty target")
+	}
+	if gateHits != 0 {
+		t.Fatalf("expected 0 gate server hits for invalid input, got %d", gateHits)
+	}
+
+	// Happy path.
+	gateRes, err := cli.GateObserve(ctx, client.GateObserveRequest{
+		RepoDir:   "/repo/path",
+		BoxID:     "pr-abcd",
+		Connector: "github",
+		Target:    "owner/repo#1",
+	})
+	if err != nil {
+		t.Fatalf("GateObserve: %v", err)
+	}
+	if gateRes.ProvenanceSHA256 != "prov-sha-256" || gateRes.TaintWatermark != 2 || !strings.Contains(gateRes.Data, "diff --git") {
+		t.Fatalf("unexpected GateObserveResponse: %+v", gateRes)
+	}
+}
+
+func TestRuleSuiteAndJudgeProofContractJSON(t *testing.T) {
+	suite := client.RuleSuite{
+		ID:              "pr-check-rule",
+		Command:         "go test ./...",
+		ProtectedPaths:  []string{"Makefile"},
+		PinnedBasePaths: []string{"Makefile", ".github/workflows/ci.yml"},
+		AllowedPrefixes: []string{"internal/"},
+	}
+	suiteJSON, err := json.Marshal(suite)
+	if err != nil {
+		t.Fatalf("marshal RuleSuite: %v", err)
+	}
+	for _, want := range []string{`"pinned_base_paths":["Makefile",".github/workflows/ci.yml"]`, `"protected_paths":["Makefile"]`} {
+		if !strings.Contains(string(suiteJSON), want) {
+			t.Fatalf("RuleSuite JSON missing %s: %s", want, suiteJSON)
+		}
+	}
+	var suiteBack client.RuleSuite
+	if err := json.Unmarshal(suiteJSON, &suiteBack); err != nil {
+		t.Fatalf("unmarshal RuleSuite: %v", err)
+	}
+	if len(suiteBack.PinnedBasePaths) != 2 || suiteBack.PinnedBasePaths[0] != "Makefile" {
+		t.Fatalf("unexpected PinnedBasePaths round-trip: %+v", suiteBack.PinnedBasePaths)
+	}
+
+	proof := client.JudgeProof{
+		JudgeID:         "judge-1",
+		Base:            "base-0",
+		ProposalDigest:  "prop-0",
+		GoalID:          "goal-1",
+		GoalDigest:      "goal-digest",
+		RuleSuiteDigest: "rule-digest",
+		EvidenceDigest:  "evidence-digest",
+	}
+	proofJSON, err := json.Marshal(proof)
+	if err != nil {
+		t.Fatalf("marshal JudgeProof: %v", err)
+	}
+	for _, want := range []string{
+		`"goal_id":"goal-1"`,
+		`"goal_digest":"goal-digest"`,
+		`"rule_suite_digest":"rule-digest"`,
+		`"evidence_digest":"evidence-digest"`,
+	} {
+		if !strings.Contains(string(proofJSON), want) {
+			t.Fatalf("JudgeProof JSON missing %s: %s", want, proofJSON)
+		}
+	}
+	var proofBack client.JudgeProof
+	if err := json.Unmarshal(proofJSON, &proofBack); err != nil {
+		t.Fatalf("unmarshal JudgeProof: %v", err)
+	}
+	if proofBack.GoalID != "goal-1" || proofBack.GoalDigest != "goal-digest" ||
+		proofBack.RuleSuiteDigest != "rule-digest" || proofBack.EvidenceDigest != "evidence-digest" {
+		t.Fatalf("unexpected JudgeProof round-trip: %+v", proofBack)
+	}
+
+	// Omitempty: absent contract fields are not emitted.
+	emptyProofJSON, err := json.Marshal(client.JudgeProof{JudgeID: "j"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unwanted := range []string{"goal_id", "goal_digest", "rule_suite_digest", "evidence_digest"} {
+		if strings.Contains(string(emptyProofJSON), unwanted) {
+			t.Fatalf("expected %q to be omitted, got %s", unwanted, emptyProofJSON)
+		}
+	}
+}

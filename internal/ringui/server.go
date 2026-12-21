@@ -79,6 +79,7 @@ func NewServer(cli *client.Client, listenAddr string) (*Server, error) {
 	mux.HandleFunc("/api/pending", s.handlePending)
 	mux.HandleFunc("/api/branches", s.handleBranches)
 	mux.HandleFunc("/api/race", s.handleRace)
+	mux.HandleFunc("/api/verify", s.handleVerify)
 	mux.HandleFunc("/api/compose", s.handleCompose)
 	mux.HandleFunc("/api/diff", s.handleDiff)
 	mux.HandleFunc("/api/log", s.handleLog)
@@ -283,6 +284,29 @@ func (s *Server) handleRace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.client.Race(r.Context(), req)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleVerify(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use POST")
+		return
+	}
+	var req client.VerifyRequest
+	if err := decodeJSONBody(r, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.BranchID = strings.TrimSpace(req.BranchID)
+	if req.BranchID == "" {
+		writeJSONError(w, http.StatusBadRequest, "branch_id is required")
+		return
+	}
+	res, err := s.client.Verify(r.Context(), req)
 	if err != nil {
 		writeProxyError(w, err)
 		return

@@ -388,6 +388,17 @@ function renderPending(data, repoDir) {
 
     const meta = document.createElement("dl");
     meta.className = "kv";
+    const appendMetaRow = (label, value, fullTitle) => {
+      const dt = document.createElement("dt");
+      dt.textContent = label;
+      const dd = document.createElement("dd");
+      dd.className = "mono";
+      dd.textContent = value;
+      if (fullTitle) {
+        dd.title = fullTitle;
+      }
+      meta.append(dt, dd);
+    };
     const rows = [
       ["Revision", proof.revision || brief.revision || data.revision || "--"],
       ["Base", proof.base || brief.base || "--"],
@@ -396,12 +407,16 @@ function renderPending(data, repoDir) {
       ["Files Changed", (brief.files_changed || []).join(", ") || "none"],
     ];
     for (const [k, v] of rows) {
-      const dt = document.createElement("dt");
-      dt.textContent = k;
-      const dd = document.createElement("dd");
-      dd.className = "mono";
-      dd.textContent = v;
-      meta.append(dt, dd);
+      appendMetaRow(k, v);
+    }
+    for (const [label, digest] of [
+      ["Goal Digest", proof.goal_digest],
+      ["Rule Suite Digest", proof.rule_suite_digest],
+      ["Evidence Digest", proof.evidence_digest],
+    ]) {
+      if (isNonEmptyString(digest)) {
+        appendMetaRow(label, shortHex(digest, 16), digest);
+      }
     }
 
     const drafts = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
@@ -464,6 +479,11 @@ function renderPending(data, repoDir) {
     collapseBtn.textContent = "Sign & Collapse";
     collapseBtn.disabled = true;
 
+    const reverifyBtn = document.createElement("button");
+    reverifyBtn.className = "btn btn-secondary";
+    reverifyBtn.type = "button";
+    reverifyBtn.textContent = "Re-verify";
+
     const discardBtn = document.createElement("button");
     discardBtn.className = "btn btn-danger";
     discardBtn.type = "button";
@@ -503,7 +523,11 @@ function renderPending(data, repoDir) {
       handleDiscard(cand, discardBtn, reasonInput.value.trim(), repoDir)
     );
 
-    actions.append(collapseBtn, discardBtn);
+    reverifyBtn.addEventListener("click", () =>
+      handleReverify(cand, reverifyBtn, repoDir)
+    );
+
+    actions.append(collapseBtn, reverifyBtn, discardBtn);
     footer.append(reasonInput, actions);
 
     card.append(head, meta, outboxBox, diffSection);
@@ -666,6 +690,32 @@ async function handleCollapse(cand, btn, refs, repoDir) {
     showBanner(`Collapse aborted: ${err.message}`, "err");
   } finally {
     btn.disabled = !(refs.diffVerified && !refs.diffBlocked);
+  }
+}
+
+async function handleReverify(cand, btn, repoDir) {
+  btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/verify", {
+      method: "POST",
+      body: JSON.stringify({
+        repo_dir: repoDir,
+        branch_id: cand.branch_id,
+      }),
+    });
+    if (res.status === "verified") {
+      showBanner(`Re-verified branch ${cand.branch_id} against current base`, "ok");
+    } else {
+      const reason = res.scar?.reason || res.status || "pruned";
+      showBanner(`Re-verify pruned ${cand.branch_id}: ${reason}`, "err");
+    }
+    await loadPending();
+  } catch (err) {
+    const prefix = err.status === 409 ? "STALE BASE / 409" : "Re-verify failed";
+    showBanner(`${prefix}: ${err.message}`, "err");
+    await loadPending();
+  } finally {
+    btn.disabled = false;
   }
 }
 

@@ -271,6 +271,33 @@ func (c *Client) Evolve(ctx context.Context, req EvolveRequest) (*EvolveResponse
 	return &out, nil
 }
 
+// Verify submits POST /v2/verify to re-verify a candidate branch against the current base.
+func (c *Client) Verify(ctx context.Context, req VerifyRequest) (*VerifyResponse, error) {
+	if strings.TrimSpace(req.BranchID) == "" {
+		return nil, errors.New("client: branch_id is required")
+	}
+	var out VerifyResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/verify", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GateObserve submits POST /v2/gate/observe to fetch tainted connector data with provenance.
+func (c *Client) GateObserve(ctx context.Context, req GateObserveRequest) (*GateObserveResponse, error) {
+	if strings.TrimSpace(req.Connector) == "" {
+		return nil, errors.New("client: connector is required")
+	}
+	if strings.TrimSpace(req.Target) == "" {
+		return nil, errors.New("client: target is required")
+	}
+	var out GateObserveResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/observe", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Collapse submits POST /v2/collapse.
 func (c *Client) Collapse(ctx context.Context, req CollapseRequest) (*CollapseResponse, error) {
 	var out CollapseResponse
