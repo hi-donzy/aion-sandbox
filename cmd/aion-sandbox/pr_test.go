@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -984,6 +985,272 @@ printf 'world\n' > hello.txt
 	}
 	if string(marker) != "done\n" {
 		t.Fatalf("marker = %q, want %q", string(marker), "done\n")
+	}
+	assertDirEmpty(t, tmpDir)
+}
+
+func TestBuildPatchApplyCommandShapeCrossPlatform(t *testing.T) {
+	patch := []byte(samplePatch)
+	cmdStr, err := buildPatchApplyCommand(patch, "echo post")
+	if err != nil {
+		t.Fatalf("buildPatchApplyCommand: %v", err)
+	}
+
+	if !strings.HasPrefix(cmdStr, "(\n") {
+		t.Fatalf("command must start with isolated subshell:\n%s", cmdStr)
+	}
+	for _, want := range []string{
+		"trap 'rm -f \"$p\"' EXIT INT TERM",
+		"command -v git",
+		"git apply --check \"$p\" && git apply \"$p\"",
+		"elif command -v patch",
+		"if patch --version >/dev/null 2>&1; then",
+		"patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\"",
+		"patch -p1 -N -i \"$p\"",
+		"neither git nor patch is installed",
+		"exit 127",
+		") && (\necho post\n)",
+	} {
+		if !strings.Contains(cmdStr, want) {
+			t.Fatalf("apply command missing %q:\n%s", want, cmdStr)
+		}
+	}
+
+	gitIdx := strings.Index(cmdStr, "command -v git")
+	patchIdx := strings.Index(cmdStr, "elif command -v patch")
+	versionIdx := strings.Index(cmdStr, "if patch --version")
+	busyboxIdx := strings.Index(cmdStr, "patch -p1 -N -i \"$p\"")
+	if !(gitIdx >= 0 && gitIdx < patchIdx && patchIdx < versionIdx && versionIdx < busyboxIdx) {
+		t.Fatalf("expected git preference before GNU patch probe before BusyBox fallback:\n%s", cmdStr)
+	}
+	if strings.Index(cmdStr, "exit 127") < busyboxIdx {
+		t.Fatalf("exit 127 fail-closed branch must come after patch fallbacks:\n%s", cmdStr)
+	}
+
+	noPost, err := buildPatchApplyCommand(patch, "   ")
+	if err != nil {
+		t.Fatalf("buildPatchApplyCommand without postCmd: %v", err)
+	}
+	if strings.Contains(noPost, ") && (") {
+		t.Fatalf("empty postCmd must not emit chained subshell:\n%s", noPost)
+	}
+}
+
+func makePatchApplyIsolatedBin(t *testing.T, fakeTools map[string]string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	for _, tool := range []string{"sh", "mktemp", "base64", "rm"} {
+		src, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+		if err := os.Symlink(src, filepath.Join(binDir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for name, body := range fakeTools {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return binDir
+}
+
+func TestBuildPatchApplyCommandPrefersGitOverPatch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	logDir := t.TempDir()
+	gitLog := filepath.Join(logDir, "git.log")
+	patchMarker := filepath.Join(logDir, "patch-called")
+	binDir := makePatchApplyIsolatedBin(t, map[string]string{
+		"git":   fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nexit 0\n", gitLog),
+		"patch": fmt.Sprintf("#!/bin/sh\nprintf 'called\\n' > %q\nexit 99\n", patchMarker),
+	})
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmdStr, err := buildPatchApplyCommand([]byte(samplePatch), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, binDir)
+	if err != nil {
+		t.Fatalf("git apply branch failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+	}
+
+	logData, err := os.ReadFile(gitLog)
+	if err != nil {
+		t.Fatalf("fake git was not invoked: %v\noutput:\n%s", err, out)
+	}
+	lines := strings.Split(strings.TrimSpace(string(logData)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly two git invocations, got %d: %q", len(lines), string(logData))
+	}
+	call1 := strings.Fields(lines[0])
+	if len(call1) != 3 || call1[0] != "apply" || call1[1] != "--check" {
+		t.Fatalf("first git invocation = %q, want exactly %q", lines[0], "apply --check <patchFile>")
+	}
+	call2 := strings.Fields(lines[1])
+	if len(call2) != 2 || call2[0] != "apply" {
+		t.Fatalf("second git invocation = %q, want exactly %q (without --check)", lines[1], "apply <patchFile>")
+	}
+	if call1[2] == "" || call1[2] != call2[1] {
+		t.Fatalf("patch file paths differ between invocations: %q vs %q", call1[2], call2[1])
+	}
+	if _, statErr := os.Stat(patchMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("patch fallback was invoked despite git being available (err=%v)", statErr)
+	}
+	assertDirEmpty(t, tmpDir)
+}
+
+func TestBuildPatchApplyCommandGNUPatchFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	patchLog := filepath.Join(t.TempDir(), "patch.log")
+	fakePatch := fmt.Sprintf(`#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "GNU patch 2.7.6"
+  exit 0
+fi
+printf '%%s\n' "$*" >> %q
+has_p1=
+has_batch=
+has_forward=
+has_no_backup=
+patch_file=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p1) has_p1=1 ;;
+    --batch) has_batch=1 ;;
+    --forward) has_forward=1 ;;
+    --no-backup-if-mismatch) has_no_backup=1 ;;
+    -i)
+      shift
+      patch_file=$1
+      ;;
+    *)
+      echo "fake GNU patch: unexpected arg $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+if [ -z "$has_p1" ] || [ -z "$has_batch" ] || [ -z "$has_forward" ] || [ -z "$has_no_backup" ] || [ -z "$patch_file" ] || [ ! -s "$patch_file" ]; then
+  echo "fake GNU patch: missing expected flags" >&2
+  exit 2
+fi
+printf 'world\n' > hello.txt
+`, patchLog)
+	binDir := makePatchApplyIsolatedBin(t, map[string]string{"patch": fakePatch})
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmdStr, err := buildPatchApplyCommand([]byte(samplePatch), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, binDir)
+	if err != nil {
+		t.Fatalf("GNU patch fallback failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+	}
+	if _, err := os.Stat(patchLog); err != nil {
+		t.Fatalf("fake GNU patch did not record an apply invocation: %v", err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "world\n" {
+		t.Fatalf("patched file = %q, want %q", string(got), "world\n")
+	}
+	assertDirEmpty(t, tmpDir)
+}
+
+func TestBuildPatchApplyCommandNeitherToolExit127(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	binDir := makePatchApplyIsolatedBin(t, nil)
+	cmdStr, err := buildPatchApplyCommand([]byte(samplePatch), "echo should-not-run")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tmpDir := t.TempDir()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, binDir)
+	if err == nil {
+		t.Fatalf("expected failure when neither git nor patch exists; output=%q", out)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 127 {
+		t.Fatalf("exit error = %v (want exit code 127); output=%q", err, out)
+	}
+	if !strings.Contains(out, "neither git nor patch is installed") {
+		t.Fatalf("missing fail-closed diagnostic; output=%q", out)
+	}
+	if strings.Contains(out, "should-not-run") {
+		t.Fatalf("postCmd ran despite missing tools: %q", out)
+	}
+	assertDirEmpty(t, tmpDir)
+}
+
+func TestBuildPatchApplyCommandCleansUpBeforePostCmd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	postCmd := fmt.Sprintf("if [ -n \"$(ls -A %q)\" ]; then echo tmp-not-empty >&2; exit 42; fi; echo post-ok", tmpDir)
+	cmdStr, err := buildPatchApplyCommand([]byte(samplePatch), postCmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
+	if err != nil {
+		t.Fatalf("apply with postCmd cleanup check failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+	}
+	if !strings.Contains(out, "post-ok") {
+		t.Fatalf("postCmd did not complete; output=%q", out)
+	}
+	if strings.Contains(out, "tmp-not-empty") {
+		t.Fatalf("temp patch file still existed when postCmd ran: %q", out)
+	}
+	assertDirEmpty(t, tmpDir)
+}
+
+func TestBuildPatchApplyCommandRejectsOrBypassInPostCmd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	badPatch := []byte("--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n")
+	cmdStr, err := buildPatchApplyCommand(badPatch, "false || echo bypassed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	tmpDir := t.TempDir()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
+	if err == nil {
+		t.Fatalf("expected non-zero exit on patch failure; output=%q\ncommand:\n%s", out, cmdStr)
+	}
+	if strings.Contains(out, "bypassed") {
+		t.Fatalf("postCmd || bypass ran despite apply failure: %q", out)
 	}
 	assertDirEmpty(t, tmpDir)
 }
