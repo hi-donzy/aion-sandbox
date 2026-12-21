@@ -55,7 +55,7 @@ Shared flags can be passed before or after the subcommand, or supplied via envir
 | `discard` | Discard a pending candidate branch and record a Scar | `--repo`, `--branch`, `--reason`, `--json` |
 | `log` | Print recent `COMMITTED` / `SCAR` ledger entries | `--repo`, `--limit` (default `20`, `0` for all), `--json` |
 | `ring` | Start the local loopback Sovereign Ring UI server | `--listen` (default `127.0.0.1:49990`) |
-| `version` | Print version information (`aion-sandbox 0.2.0`) | — |
+| `version` | Print version information (`aion-sandbox 0.1.1`) | — |
 
 ## End-to-End Zero-Credential Workflow
 
@@ -113,9 +113,9 @@ aion-sandbox discard --repo /srv/repos/example --branch b2 --reason "superseded"
 aion-sandbox log --repo /srv/repos/example --limit 20
 ```
 
-## PR Verification (v0.2.0)
+## PR Verification (v0.1.1)
 
-`aion-sandbox` v0.2.0 adds a PR-focused verification surface built on the `boled v0.1.4` proof contract:
+`aion-sandbox` v0.1.1 adds a PR-focused verification surface built on the `boled v0.1.4` proof contract:
 
 - **`verify`**: Re-verifies a pending candidate branch via `POST /v2/verify`. Exits `0` when `status == "verified"` and `1` when pruned or rejected (including `409` stale-base conflicts).
 - **Pinned-base and protected rules**: `run`, `race`, `pr check`, and `pr race` accept repeatable `--pin-base` (`RuleSuite.PinnedBasePaths`) and `--protect` (`RuleSuite.ProtectedPaths`); PR commands also accept repeatable `--allow-prefix` (`RuleSuite.AllowedPrefixes`).
