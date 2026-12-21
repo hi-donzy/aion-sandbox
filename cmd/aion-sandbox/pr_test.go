@@ -738,6 +738,40 @@ func TestCLIPRRace(t *testing.T) {
 	}
 }
 
+func runApplyShell(t *testing.T, cmdStr, dir, tmpDir, pathEnv string) (string, error) {
+	t.Helper()
+	shPath, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh not available")
+	}
+	cmd := exec.Command(shPath, "-c", cmdStr)
+	cmd.Dir = dir
+	env := []string{"TMPDIR=" + tmpDir}
+	if pathEnv != "" {
+		env = append(env, "PATH="+pathEnv)
+	} else if p := os.Getenv("PATH"); p != "" {
+		env = append(env, "PATH="+p)
+	}
+	cmd.Env = env
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func assertDirEmpty(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		var names []string
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("temp dir %s not empty after apply: %v", dir, names)
+	}
+}
+
 func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX sh apply test skipped on Windows")
@@ -750,11 +784,15 @@ func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
 	}
 	for _, want := range []string{
 		"mktemp",
-		"trap 'rm -f \"$p\"' EXIT",
+		"trap 'rm -f \"$p\"' EXIT INT TERM",
 		"base64 -d",
-		"patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\"",
-		"command -v patch",
+		"command -v git",
 		"git apply --check \"$p\" && git apply \"$p\"",
+		"command -v patch",
+		"patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\"",
+		"patch -p1 -N -i \"$p\"",
+		"neither git nor patch is installed",
+		"&& (",
 		"echo done > marker.txt",
 	} {
 		if !strings.Contains(cmdStr, want) {
@@ -763,12 +801,11 @@ func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	tmpDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("sh", "-c", cmdStr)
-	cmd.Dir = dir
-	out, err := cmd.CombinedOutput()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
 	if err != nil {
 		t.Fatalf("sh -c apply failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
 	}
@@ -786,6 +823,7 @@ func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
 	if string(marker) != "done\n" {
 		t.Fatalf("marker = %q, want %q", string(marker), "done\n")
 	}
+	assertDirEmpty(t, tmpDir)
 
 	if _, err := buildPatchApplyCommand(nil, ""); err == nil {
 		t.Fatal("expected error for empty patch")
@@ -793,4 +831,159 @@ func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
 	if _, err := buildPatchApplyCommand([]byte("bad\x00patch"), ""); err == nil {
 		t.Fatal("expected error for NUL byte patch")
 	}
+}
+
+func TestBuildPatchApplyCommandIsolatesCleanup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	patch := []byte("--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+world\n")
+	seedRepo := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("postCmd cannot redirect trap cleanup", func(t *testing.T) {
+		sentinelDir := t.TempDir()
+		sentinel := filepath.Join(sentinelDir, "sentinel.txt")
+		if err := os.WriteFile(sentinel, []byte("keep me\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmdStr, err := buildPatchApplyCommand(patch, "p="+sentinel+"; echo post-ran")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := seedRepo(t)
+		tmpDir := t.TempDir()
+		out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
+		if err != nil {
+			t.Fatalf("apply failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+		}
+		if !strings.Contains(out, "post-ran") {
+			t.Fatalf("postCmd did not run; output=%q", out)
+		}
+		if data, err := os.ReadFile(sentinel); err != nil || string(data) != "keep me\n" {
+			t.Fatalf("sentinel file was modified or deleted: err=%v data=%q", err, data)
+		}
+		assertDirEmpty(t, tmpDir)
+	})
+
+	t.Run("postCmd exec cannot bypass cleanup", func(t *testing.T) {
+		cmdStr, err := buildPatchApplyCommand(patch, "exec true")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := seedRepo(t)
+		tmpDir := t.TempDir()
+		out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
+		if err != nil {
+			t.Fatalf("apply failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+		}
+		assertDirEmpty(t, tmpDir)
+	})
+
+	t.Run("postCmd with semicolon skipped when apply fails", func(t *testing.T) {
+		badPatch := []byte("--- a/missing.txt\n+++ b/missing.txt\n@@ -1 +1 @@\n-x\n+y\n")
+		cmdStr, err := buildPatchApplyCommand(badPatch, "echo ran > ran.txt; echo should-not-run")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		tmpDir := t.TempDir()
+		out, err := runApplyShell(t, cmdStr, dir, tmpDir, "")
+		if err == nil {
+			t.Fatalf("expected apply failure, got success; output=%q\ncommand:\n%s", out, cmdStr)
+		}
+		if strings.Contains(out, "should-not-run") {
+			t.Fatalf("postCmd ran despite apply failure: %q", out)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "ran.txt")); !os.IsNotExist(statErr) {
+			t.Fatalf("postCmd side effect exists despite apply failure (err=%v)", statErr)
+		}
+		assertDirEmpty(t, tmpDir)
+	})
+}
+
+func TestBuildPatchApplyCommandBusyBoxPatchFallback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	binDir := t.TempDir()
+	for _, tool := range []string{"sh", "mktemp", "base64", "rm"} {
+		src, err := exec.LookPath(tool)
+		if err != nil {
+			t.Skipf("%s not available: %v", tool, err)
+		}
+		if err := os.Symlink(src, filepath.Join(binDir, tool)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fakePatch := `#!/bin/sh
+p_flag=
+n_flag=
+patch_file=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --version)
+      echo "BusyBox v1.36.1 multi-call binary" >&2
+      exit 1
+      ;;
+    --batch|--forward|--no-backup-if-mismatch)
+      echo "patch: unrecognized option $1" >&2
+      exit 1
+      ;;
+    -p1) p_flag=1 ;;
+    -N) n_flag=1 ;;
+    -i)
+      shift
+      patch_file=$1
+      ;;
+  esac
+  shift
+done
+if [ -z "$p_flag" ] || [ -z "$n_flag" ] || [ -z "$patch_file" ] || [ ! -s "$patch_file" ]; then
+  echo "fake patch: unexpected invocation" >&2
+  exit 2
+fi
+printf 'world\n' > hello.txt
+`
+	if err := os.WriteFile(filepath.Join(binDir, "patch"), []byte(fakePatch), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	patch := []byte("--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+world\n")
+	cmdStr, err := buildPatchApplyCommand(patch, "echo done > marker.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	out, err := runApplyShell(t, cmdStr, dir, tmpDir, binDir)
+	if err != nil {
+		t.Fatalf("busybox fallback apply failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "world\n" {
+		t.Fatalf("patched file = %q, want %q", string(got), "world\n")
+	}
+	marker, err := os.ReadFile(filepath.Join(dir, "marker.txt"))
+	if err != nil {
+		t.Fatalf("postCmd marker not created: %v", err)
+	}
+	if string(marker) != "done\n" {
+		t.Fatalf("marker = %q, want %q", string(marker), "done\n")
+	}
+	assertDirEmpty(t, tmpDir)
 }

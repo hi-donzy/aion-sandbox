@@ -199,8 +199,10 @@ func ingestPatch(ctx context.Context, cli *client.Client, repoDir, branchID, pat
 }
 
 // buildPatchApplyCommand produces a POSIX sh command that base64-decodes patchBytes
-// into a temp file, applies it cleanly, removes the temp file via trap, and only then
-// executes postCmd (if non-empty). Base64 is pure ASCII and requires no shell escaping.
+// into a temp file, applies it cleanly, and removes the temp file via trap before
+// postCmd (if non-empty) runs. All apply work and cleanup happen inside a dedicated
+// subshell so postCmd cannot redirect cleanup (e.g. by reassigning p) or bypass it
+// (e.g. via exec). Base64 is pure ASCII and requires no shell escaping.
 func buildPatchApplyCommand(patchBytes []byte, postCmd string) (string, error) {
 	if len(patchBytes) == 0 {
 		return "", errors.New("patch is empty")
@@ -210,20 +212,31 @@ func buildPatchApplyCommand(patchBytes []byte, postCmd string) (string, error) {
 	}
 	encoded := base64.StdEncoding.EncodeToString(patchBytes)
 	var b strings.Builder
+	b.WriteString("(\n")
 	b.WriteString("p=$(mktemp) || exit 1\n")
-	b.WriteString("trap 'rm -f \"$p\"' EXIT\n")
+	b.WriteString("trap 'rm -f \"$p\"' EXIT INT TERM\n")
 	b.WriteString("printf '%s' '")
 	b.WriteString(encoded)
 	b.WriteString("' | base64 -d > \"$p\" || exit 1\n")
-	b.WriteString("if command -v patch >/dev/null 2>&1; then\n")
-	b.WriteString("  patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\" || exit 1\n")
-	b.WriteString("else\n")
+	b.WriteString("if command -v git >/dev/null 2>&1; then\n")
 	b.WriteString("  git apply --check \"$p\" && git apply \"$p\" || exit 1\n")
+	b.WriteString("elif command -v patch >/dev/null 2>&1; then\n")
+	b.WriteString("  if patch --version >/dev/null 2>&1; then\n")
+	b.WriteString("    patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\" || exit 1\n")
+	b.WriteString("  else\n")
+	b.WriteString("    patch -p1 -N -i \"$p\" || exit 1\n")
+	b.WriteString("  fi\n")
+	b.WriteString("else\n")
+	b.WriteString("  printf 'patch apply failed: neither git nor patch is installed\\n' >&2\n")
+	b.WriteString("  exit 127\n")
 	b.WriteString("fi\n")
+	b.WriteString(")")
 	if strings.TrimSpace(postCmd) != "" {
+		b.WriteString(" && (\n")
 		b.WriteString(postCmd)
-		b.WriteString("\n")
+		b.WriteString("\n)")
 	}
+	b.WriteString("\n")
 	return b.String(), nil
 }
 
