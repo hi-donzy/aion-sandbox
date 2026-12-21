@@ -18,7 +18,7 @@ import (
 	"github.com/hi-donzy/aion-sandbox/internal/ringui"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 type sharedFlags struct {
 	remote    string
@@ -96,6 +96,10 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runEvolve(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "race":
 		return runRace(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "verify":
+		return runVerify(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "pr":
+		return runPR(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "compose":
 		return runCompose(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "branches":
@@ -127,6 +131,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  status    Verify pinned TLS 1.3 connectivity and print boled status")
 	fmt.Fprintln(w, "  run       Execute a zero-credential sandboxed run via /v2/evolve")
 	fmt.Fprintln(w, "  race      Execute N competing branches in parallel via /v2/race")
+	fmt.Fprintln(w, "  verify    Re-verify a pending candidate branch via /v2/verify")
+	fmt.Fprintln(w, "  pr        Verify untrusted PR patches (pr check / pr race)")
 	fmt.Fprintln(w, "  pending   List pending verified candidates and Point-A obligations")
 	fmt.Fprintln(w, "  diff      Fetch digest-verified unified diff for a pending branch")
 	fmt.Fprintln(w, "  compose   Merge two orthogonal verified branches via /v2/compose")
@@ -191,6 +197,8 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		objective string
 		ringID    string
 		timeout   time.Duration
+		pinBase   stringSliceFlag
+		protect   stringSliceFlag
 	)
 	ringID = strings.TrimSpace(getenv("BOLE_RING_ID"))
 	fs := flag.NewFlagSet("run", flag.ContinueOnError)
@@ -203,6 +211,8 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 	fs.StringVar(&objective, "objective", "", "optional goal objective description")
 	fs.StringVar(&ringID, "ring-id", ringID, "enrolled Ring ID (env: BOLE_RING_ID)")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "wall-clock timeout for sandboxed run")
+	fs.Var(&pinBase, "pin-base", "base-pinned path that the proposal may not modify (repeatable)")
+	fs.Var(&protect, "protect", "protected path that the proposal may not modify (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -246,8 +256,10 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		Goal: client.Goal{
 			Objective: objective,
 			Rules: client.RuleSuite{
-				ID:      "cli-rule",
-				Command: ruleCmd,
+				ID:              "cli-rule",
+				Command:         ruleCmd,
+				ProtectedPaths:  []string(protect),
+				PinnedBasePaths: []string(pinBase),
 			},
 			Quota:        quota,
 			IssuedByRing: resolvedRingID,
@@ -295,6 +307,105 @@ func runEvolve(ctx context.Context, args []string, shared sharedFlags, getenv fu
 	return 1
 }
 
+func runVerify(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
+	var (
+		repoDir string
+		branch  string
+		jsonOut bool
+		timeout time.Duration
+	)
+	fs := flag.NewFlagSet("verify", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	bindSharedFlags(fs, &shared, getenv)
+	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
+	fs.StringVar(&branch, "branch", "", "candidate branch ID to re-verify")
+	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "wall-clock timeout for verify")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+
+	repoDir = strings.TrimSpace(repoDir)
+	branch = strings.TrimSpace(branch)
+	if repoDir == "" || branch == "" {
+		fmt.Fprintln(stderr, "error: --repo and --branch are required")
+		return 2
+	}
+
+	cli, err := shared.newClient(timeout + 15*time.Second)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 1
+	}
+
+	verifyCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	resp, err := cli.Verify(verifyCtx, client.VerifyRequest{
+		RepoDir:  repoDir,
+		BranchID: branch,
+	})
+	if err != nil {
+		fmt.Fprintf(stderr, "error: verify failed: %v\n", err)
+		var apiErr *client.APIError
+		if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Output) != "" {
+			fmt.Fprintf(stderr, "output:\n%s\n", strings.TrimSpace(apiErr.Output))
+		}
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(resp); err != nil {
+			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		if resp.Status == "verified" {
+			return 0
+		}
+		return 1
+	}
+
+	if resp.Status == "verified" {
+		fmt.Fprintf(stdout, "status:          %s\n", resp.Status)
+		fmt.Fprintf(stdout, "branch:          %s\n", resp.BranchID)
+		if resp.Proof != nil {
+			p := resp.Proof
+			fmt.Fprintf(stdout, "base:            %s\n", p.Base)
+			fmt.Fprintf(stdout, "proposal_digest: %s\n", p.ProposalDigest)
+			if p.GoalDigest != "" {
+				fmt.Fprintf(stdout, "goal_digest:     %s\n", p.GoalDigest)
+			}
+			if p.RuleSuiteDigest != "" {
+				fmt.Fprintf(stdout, "rule_suite_digest: %s\n", p.RuleSuiteDigest)
+			}
+			if p.EvidenceDigest != "" {
+				fmt.Fprintf(stdout, "evidence_digest: %s\n", p.EvidenceDigest)
+			}
+			fmt.Fprintf(stdout, "files_changed:   %s\n", strings.Join(p.Brief.FilesChanged, ", "))
+			fmt.Fprintf(stdout, "taint_level:     %d\n", p.Brief.TaintLevel)
+			if strings.TrimSpace(p.ProbeOutput) != "" {
+				fmt.Fprintf(stdout, "probe_output:\n%s\n", strings.TrimSpace(p.ProbeOutput))
+			}
+		}
+		return 0
+	}
+
+	fmt.Fprintf(stderr, "status:          %s (branch=%s)\n", resp.Status, resp.BranchID)
+	if resp.Scar != nil {
+		fmt.Fprintf(stderr, "scar_reason:     %s\n", resp.Scar.Reason)
+		fmt.Fprintf(stderr, "scar_diff:       %s\n", resp.Scar.DiffDigest)
+		if strings.TrimSpace(resp.Scar.Output) != "" {
+			fmt.Fprintf(stderr, "scar_output:\n%s\n", strings.TrimSpace(resp.Scar.Output))
+		}
+	}
+	return 1
+}
+
 type stringSliceFlag []string
 
 func (s *stringSliceFlag) String() string {
@@ -317,6 +428,8 @@ func runRace(ctx context.Context, args []string, shared sharedFlags, getenv func
 		ringID  string
 		timeout time.Duration
 		jsonOut bool
+		pinBase stringSliceFlag
+		protect stringSliceFlag
 	)
 	ringID = strings.TrimSpace(getenv("BOLE_RING_ID"))
 	fs := flag.NewFlagSet("race", flag.ContinueOnError)
@@ -331,6 +444,8 @@ func runRace(ctx context.Context, args []string, shared sharedFlags, getenv func
 	fs.StringVar(&ringID, "ring-id", ringID, "enrolled Ring ID (env: BOLE_RING_ID)")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "wall-clock timeout for race")
 	fs.BoolVar(&jsonOut, "json", false, "output indented JSON")
+	fs.Var(&pinBase, "pin-base", "base-pinned path that proposals may not modify (repeatable)")
+	fs.Var(&protect, "protect", "protected path that proposals may not modify (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
@@ -414,8 +529,10 @@ func runRace(ctx context.Context, args []string, shared sharedFlags, getenv func
 			Goal: client.Goal{
 				Objective: "aion-sandbox CLI race",
 				Rules: client.RuleSuite{
-					ID:      "cli-race-rule",
-					Command: ruleCmd,
+					ID:              "cli-race-rule",
+					Command:         ruleCmd,
+					ProtectedPaths:  []string(protect),
+					PinnedBasePaths: []string(pinBase),
 				},
 				Quota:        quota,
 				IssuedByRing: resolvedRingID,

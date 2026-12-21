@@ -1,0 +1,796 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/hi-donzy/aion-sandbox/internal/client"
+)
+
+const samplePatch = `--- a/hello.txt
++++ b/hello.txt
+@@ -1 +1 @@
+-hello
++world
+`
+
+func writeSamplePatch(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "pr.patch")
+	if err := os.WriteFile(p, []byte(samplePatch), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func envForURL(u string) func(string) string {
+	return func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return u
+		}
+		return ""
+	}
+}
+
+func TestCLIVerify(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/verify" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req client.VerifyRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if req.RepoDir != "/repo" {
+			t.Errorf("unexpected repo_dir: %q", req.RepoDir)
+		}
+		switch req.BranchID {
+		case "branch-ok":
+			_ = json.NewEncoder(w).Encode(client.VerifyResponse{
+				Status:   "verified",
+				BranchID: "branch-ok",
+				Proof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					GoalDigest:      "goal-digest",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"main.go"}, TaintLevel: 0},
+				},
+			})
+		case "branch-pruned":
+			_ = json.NewEncoder(w).Encode(client.VerifyResponse{
+				Status:   "pruned",
+				BranchID: "branch-pruned",
+				Scar:     &client.Scar{Reason: "clean-room rule failed", DiffDigest: "dd-bad"},
+			})
+		case "branch-stale":
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "BASE_MOVED"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	// Verified -> exit 0.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"verify", "--repo", "/repo", "--branch", "branch-ok"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("verify verified expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{"status:          verified", "branch-ok", "base-0", "prop-0", "goal-digest", "rules-digest", "evidence-digest"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("verify output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Verified --json.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"verify", "--repo", "/repo", "--branch", "branch-ok", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("verify --json expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var parsed client.VerifyResponse
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil || parsed.Status != "verified" || parsed.Proof == nil {
+		t.Fatalf("unexpected verify --json: err=%v parsed=%+v", err, parsed)
+	}
+
+	// Pruned -> exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"verify", "--repo", "/repo", "--branch", "branch-pruned"}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("verify pruned expected 1, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "pruned") || !strings.Contains(errBuf.String(), "clean-room rule failed") {
+		t.Fatalf("verify pruned stderr missing details: %q", errBuf.String())
+	}
+
+	// 409 conflict -> exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"verify", "--repo", "/repo", "--branch", "branch-stale"}, getenv, &out, &errBuf)
+	if code != 1 || !strings.Contains(errBuf.String(), "409") {
+		t.Fatalf("verify 409 expected exit 1 with 409, got code=%d stderr=%q", code, errBuf.String())
+	}
+
+	// Missing flags -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"verify", "--repo", "/repo"}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("verify missing --branch expected 2, got %d", code)
+	}
+}
+
+func TestCLIPinBaseProtectForwarding(t *testing.T) {
+	var lastEvolve client.EvolveRequest
+	var lastRace client.RaceAPIPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			_ = json.NewDecoder(r.Body).Decode(&lastEvolve)
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: "b1",
+				Proof:    &client.JudgeProof{Base: "b0", ProposalDigest: "p0"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			_ = json.NewDecoder(r.Body).Decode(&lastRace)
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "g1",
+				JudgeMode:      "auto",
+				WinnerBranchID: "b1",
+				WinnerProof:    &client.JudgeProof{Base: "b0", ProposalDigest: "p0"},
+				Outcomes:       []client.BranchOutcome{{BranchID: "b1", Status: "winner"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"run", "--repo", "/repo", "--rule", "true",
+		"--pin-base", "Makefile", "--pin-base", ".github/workflows/ci.yml",
+		"--protect", "SECURITY.md",
+		"--", "echo", "hi",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("run with pin-base/protect expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if got := lastEvolve.Goal.Rules.PinnedBasePaths; len(got) != 2 || got[0] != "Makefile" || got[1] != ".github/workflows/ci.yml" {
+		t.Fatalf("unexpected run pinned_base_paths: %+v", got)
+	}
+	if got := lastEvolve.Goal.Rules.ProtectedPaths; len(got) != 1 || got[0] != "SECURITY.md" {
+		t.Fatalf("unexpected run protected_paths: %+v", got)
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"race", "--repo", "/repo", "--rule", "true",
+		"--pin-base", "Makefile",
+		"--protect", "SECURITY.md",
+		"--cmd", "b1=echo 1",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("race with pin-base/protect expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if got := lastRace.Race.Goal.Rules.PinnedBasePaths; len(got) != 1 || got[0] != "Makefile" {
+		t.Fatalf("unexpected race pinned_base_paths: %+v", got)
+	}
+	if got := lastRace.Race.Goal.Rules.ProtectedPaths; len(got) != 1 || got[0] != "SECURITY.md" {
+		t.Fatalf("unexpected race protected_paths: %+v", got)
+	}
+}
+
+func TestCLIPRCheckPatch(t *testing.T) {
+	var (
+		mode       = "verified"
+		lastEvolve client.EvolveRequest
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			if err := json.NewDecoder(r.Body).Decode(&lastEvolve); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if mode == "pruned" {
+				_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+					Status:   "pruned",
+					BranchID: lastEvolve.BranchID,
+					Scar:     &client.Scar{Base: "base-0", DiffDigest: "dd-bad", Reason: "protected path modified", Output: "FAIL"},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: lastEvolve.BranchID,
+				Driver:   "microvm",
+				Proof: &client.JudgeProof{
+					JudgeID:         "judge-1",
+					Base:            "base-0",
+					DiffDigest:      "diff-0",
+					ProposalDigest:  "prop-0",
+					GoalID:          "goal-0",
+					GoalDigest:      "goal-digest",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 0},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+	patchPath := writeSamplePatch(t)
+
+	// Text verified.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "check",
+		"--repo", "/repo", "--rule", "go test ./...",
+		"--patch", patchPath,
+		"--pin-base", "Makefile", "--protect", "SECURITY.md", "--allow-prefix", "internal/",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check verified expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{"status:            verified", "prop-0", "rules-digest", "evidence-digest", "hello.txt", "pinned_base_paths: Makefile"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pr check text output missing %q:\n%s", want, out.String())
+		}
+	}
+	if !strings.HasPrefix(lastEvolve.BranchID, "pr-") {
+		t.Fatalf("expected generated branch ID with pr- prefix, got %q", lastEvolve.BranchID)
+	}
+	if !strings.Contains(lastEvolve.Command, "patch -p1 --batch --forward --no-backup-if-mismatch") || !strings.Contains(lastEvolve.Command, "base64 -d") {
+		t.Fatalf("expected patch apply wrapper command, got:\n%s", lastEvolve.Command)
+	}
+	rules := lastEvolve.Goal.Rules
+	if rules.Command != "go test ./..." {
+		t.Fatalf("unexpected rule command: %q", rules.Command)
+	}
+	if len(rules.PinnedBasePaths) != 1 || rules.PinnedBasePaths[0] != "Makefile" {
+		t.Fatalf("unexpected pinned_base_paths: %+v", rules.PinnedBasePaths)
+	}
+	if len(rules.ProtectedPaths) != 1 || rules.ProtectedPaths[0] != "SECURITY.md" {
+		t.Fatalf("unexpected protected_paths: %+v", rules.ProtectedPaths)
+	}
+	if len(rules.AllowedPrefixes) != 1 || rules.AllowedPrefixes[0] != "internal/" {
+		t.Fatalf("unexpected allowed_prefixes: %+v", rules.AllowedPrefixes)
+	}
+	if lastEvolve.Goal.Objective != "Verify untrusted PR patch" {
+		t.Fatalf("unexpected objective: %q", lastEvolve.Goal.Objective)
+	}
+
+	// JSON verified.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath,
+		"--pin-base", "Makefile", "--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check --format json expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var checkReport PRCheckReport
+	if err := json.Unmarshal(out.Bytes(), &checkReport); err != nil {
+		t.Fatalf("invalid pr check JSON: %v\n%s", err, out.String())
+	}
+	if checkReport.Status != "verified" || checkReport.Proof == nil ||
+		checkReport.Proof.RuleSuiteDigest != "rules-digest" || checkReport.Proof.EvidenceDigest != "evidence-digest" {
+		t.Fatalf("unexpected PRCheckReport: %+v", checkReport)
+	}
+	if checkReport.Source != "patch:"+patchPath || len(checkReport.PinnedBasePaths) != 1 {
+		t.Fatalf("unexpected PRCheckReport metadata: %+v", checkReport)
+	}
+
+	// --json alias.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath, "--json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check --json expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &checkReport); err != nil || checkReport.Status != "verified" {
+		t.Fatalf("unexpected pr check --json output: err=%v report=%+v", err, checkReport)
+	}
+
+	// Markdown verified.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath, "--format", "markdown",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check markdown expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"## aion-sandbox PR Verification",
+		"| Verdict | verified |",
+		"| Proposal Digest | prop-0 |",
+		"| Rule Suite Digest | rules-digest |",
+		"| Evidence Digest | evidence-digest |",
+		"| Files Changed | hello.txt |",
+		"| Taint Level | 0 |",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pr check markdown missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Pruned -> exit 1.
+	mode = "pruned"
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath,
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("pr check pruned expected 1, got %d", code)
+	}
+	if !strings.Contains(out.String(), "status:            pruned") || !strings.Contains(out.String(), "protected path modified") {
+		t.Fatalf("pr check pruned output missing details:\n%s", out.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath, "--format", "markdown",
+	}, getenv, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "| Scar Reason | protected path modified |") {
+		t.Fatalf("pr check pruned markdown expected exit 1 with scar reason, got %d:\n%s", code, out.String())
+	}
+	mode = "verified"
+
+	// Missing source -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"pr", "check", "--repo", "/repo", "--rule", "true"}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check missing source expected 2, got %d", code)
+	}
+
+	// Conflicting sources -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--patch", patchPath, "--connector", "github", "--target", "owner/repo#1",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check conflicting sources expected 2, got %d", code)
+	}
+
+	// Connector without target -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--connector", "github",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check connector without target expected 2, got %d", code)
+	}
+
+	// Unreadable patch file -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", filepath.Join(t.TempDir(), "missing.patch"),
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check missing patch file expected 2, got %d", code)
+	}
+
+	// Oversized patch (> 2 MiB) -> exit 2.
+	bigPatch := filepath.Join(t.TempDir(), "big.patch")
+	if err := os.WriteFile(bigPatch, bytes.Repeat([]byte("a"), maxPatchBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", bigPatch,
+	}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "exceeds") {
+		t.Fatalf("pr check oversized patch expected exit 2, got %d stderr=%q", code, errBuf.String())
+	}
+
+	// NUL-byte patch -> exit 2.
+	nulPatch := filepath.Join(t.TempDir(), "nul.patch")
+	if err := os.WriteFile(nulPatch, []byte("--- a/x\n+++ b/x\n\x00bad\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", nulPatch,
+	}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "NUL") {
+		t.Fatalf("pr check NUL patch expected exit 2, got %d stderr=%q", code, errBuf.String())
+	}
+
+	// Empty patch -> exit 2.
+	emptyPatch := filepath.Join(t.TempDir(), "empty.patch")
+	if err := os.WriteFile(emptyPatch, []byte("   \n\t\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", emptyPatch,
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check empty patch expected 2, got %d", code)
+	}
+
+	// Invalid --format -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath, "--format", "xml",
+	}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "invalid --format") {
+		t.Fatalf("pr check invalid format expected exit 2, got %d stderr=%q", code, errBuf.String())
+	}
+
+	// Conflicting --json and --format -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true", "--patch", patchPath, "--format", "markdown", "--json",
+	}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "conflicts") {
+		t.Fatalf("pr check --json/--format conflict expected exit 2, got %d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIPRCheckConnectorGateObserveOrdering(t *testing.T) {
+	var (
+		order      []string
+		lastGate   client.GateObserveRequest
+		lastEvolve client.EvolveRequest
+		gateData   = samplePatch
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			order = append(order, "gate")
+			if err := json.NewDecoder(r.Body).Decode(&lastGate); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-sha-256",
+				TaintWatermark:   2,
+				Data:             gateData,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			order = append(order, "evolve")
+			if err := json.NewDecoder(r.Body).Decode(&lastEvolve); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: lastEvolve.BranchID,
+				Proof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 2},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--connector", "github", "--target", "owner/repo#42",
+		"--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check connector expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(order) != 2 || order[0] != "gate" || order[1] != "evolve" {
+		t.Fatalf("expected /v2/gate/observe before /v2/evolve, got order=%v", order)
+	}
+	if lastGate.Connector != "github" || lastGate.Target != "owner/repo#42" || lastGate.RepoDir != "/repo" {
+		t.Fatalf("unexpected gate observe request: %+v", lastGate)
+	}
+	if !strings.HasPrefix(lastGate.BoxID, "pr-") || lastGate.BoxID != lastEvolve.BranchID {
+		t.Fatalf("expected gate BoxID to match generated branch ID, gate=%q evolve=%q", lastGate.BoxID, lastEvolve.BranchID)
+	}
+	var report PRCheckReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, out.String())
+	}
+	if report.ProvenanceSHA256 != "prov-sha-256" || report.TaintWatermark != 2 {
+		t.Fatalf("report missing provenance/taint: %+v", report)
+	}
+	if report.Source != "connector:github:owner/repo#42" {
+		t.Fatalf("unexpected report source: %q", report.Source)
+	}
+
+	// Gate observe returning invalid data (empty/NUL) fails closed with exit 2.
+	gateData = ""
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--connector", "github", "--target", "owner/repo#42",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr check empty gate data expected 2, got %d stderr=%q", code, errBuf.String())
+	}
+}
+
+func TestCLIPRRace(t *testing.T) {
+	var lastRace client.RaceAPIPayload
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			if err := json.NewDecoder(r.Body).Decode(&lastRace); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if lastRace.Race.Goal.Rules.Command == "fail-all" {
+				_ = json.NewEncoder(w).Encode(client.RaceResult{
+					GoalID:      "g-fail",
+					JudgeMode:   "auto",
+					PrunedCount: 2,
+					Outcomes: []client.BranchOutcome{
+						{BranchID: "b1", Driver: "pivot-container", Status: "pruned", DurationMS: 50, ScarReason: "exit 1"},
+						{BranchID: "b2", Driver: "pivot-container", Status: "pruned", DurationMS: 60, ScarReason: "exit 1"},
+					},
+					DurationMS: 70,
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "g-ok",
+				JudgeMode:      "human",
+				WinnerBranchID: "b1",
+				WinnerFrozen:   true,
+				WinnerProof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 0},
+				},
+				Survivors: []client.SurvivorCandidate{
+					{BranchID: "b1", Driver: "pivot-container", DurationMS: 80, Frozen: true},
+					{BranchID: "b2", Driver: "pivot-container", DurationMS: 90, Frozen: true},
+				},
+				Outcomes: []client.BranchOutcome{
+					{BranchID: "b1", Driver: "pivot-container", Status: "survivor", DurationMS: 80},
+					{BranchID: "b2", Driver: "pivot-container", Status: "survivor", DurationMS: 90},
+				},
+				DurationMS: 100,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+	patchPath := writeSamplePatch(t)
+
+	// Race with multiple --cmd, JSON.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "go test ./...",
+		"--patch", patchPath,
+		"--pin-base", "Makefile", "--protect", "SECURITY.md",
+		"--cmd", "b1=echo 1", "--cmd", "b2=echo 2",
+		"--keep-all", "--freeze",
+		"--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr race expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(lastRace.Race.Candidates) != 2 || !lastRace.Race.KeepAllSurvivors || !lastRace.Race.FreezeWinner {
+		t.Fatalf("unexpected race payload: %+v", lastRace.Race)
+	}
+	for i, want := range []string{"echo 1", "echo 2"} {
+		cand := lastRace.Race.Candidates[i]
+		if !strings.Contains(cand.Command, "base64 -d") || !strings.Contains(cand.Command, "patch -p1") || !strings.Contains(cand.Command, want) {
+			t.Fatalf("candidate %d command not wrapped with patch apply + strategy %q:\n%s", i, want, cand.Command)
+		}
+	}
+	rules := lastRace.Race.Goal.Rules
+	if rules.Command != "go test ./..." || len(rules.PinnedBasePaths) != 1 || len(rules.ProtectedPaths) != 1 {
+		t.Fatalf("unexpected race rules: %+v", rules)
+	}
+	var raceReport PRRaceReport
+	if err := json.Unmarshal(out.Bytes(), &raceReport); err != nil {
+		t.Fatalf("decode race report: %v\n%s", err, out.String())
+	}
+	if raceReport.Status != "verified" || raceReport.WinnerBranchID != "b1" || len(raceReport.Survivors) != 2 {
+		t.Fatalf("unexpected PRRaceReport: %+v", raceReport)
+	}
+	if raceReport.WinnerProof == nil || raceReport.WinnerProof.RuleSuiteDigest != "rules-digest" {
+		t.Fatalf("race report missing winner proof digests: %+v", raceReport.WinnerProof)
+	}
+
+	// Markdown output.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true", "--patch", patchPath,
+		"--cmd", "b1=echo 1", "--cmd", "b2=echo 2", "--format", "markdown",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr race markdown expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"## aion-sandbox PR Race",
+		"| Verdict | verified |",
+		"| Winner | b1 |",
+		"### Branch Outcomes",
+		"| b1 | survivor | pivot-container | 80 |",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pr race markdown missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Positional -- <cmd...> with --count.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true", "--patch", patchPath,
+		"--count", "3", "--", "echo", "ok",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr race positional expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastRace.Race.Count != 3 || len(lastRace.Race.Candidates) != 1 ||
+		!strings.Contains(lastRace.Race.Candidates[0].Command, "echo ok") {
+		t.Fatalf("unexpected positional race payload: %+v", lastRace.Race)
+	}
+
+	// All pruned -> exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "fail-all", "--patch", patchPath,
+		"--cmd", "b1=echo 1", "--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("pr race all-pruned expected 1, got %d", code)
+	}
+	raceReport = PRRaceReport{}
+	if err := json.Unmarshal(out.Bytes(), &raceReport); err != nil || raceReport.Status != "pruned" || raceReport.PrunedCount != 2 {
+		t.Fatalf("unexpected pruned race report: err=%v report=%+v", err, raceReport)
+	}
+
+	// Missing strategy -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true", "--patch", patchPath,
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr race missing strategy expected 2, got %d", code)
+	}
+
+	// Missing patch source -> exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true", "--cmd", "b1=echo 1",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr race missing source expected 2, got %d", code)
+	}
+
+	// pr help / unknown subcommand -> usage and exit 2.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"pr", "help"}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(out.String(), "pr <check|race>") {
+		t.Fatalf("pr help expected usage and exit 2, got code=%d out=%q", code, out.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"pr", "bogus"}, getenv, &out, &errBuf)
+	if code != 2 || !strings.Contains(errBuf.String(), "unknown pr subcommand") {
+		t.Fatalf("pr bogus expected exit 2 with usage, got code=%d err=%q", code, errBuf.String())
+	}
+}
+
+func TestBuildPatchApplyCommandAppliesUnifiedDiff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX sh apply test skipped on Windows")
+	}
+
+	patch := "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-hello\n+world\n"
+	cmdStr, err := buildPatchApplyCommand([]byte(patch), "echo done > marker.txt")
+	if err != nil {
+		t.Fatalf("buildPatchApplyCommand: %v", err)
+	}
+	for _, want := range []string{
+		"mktemp",
+		"trap 'rm -f \"$p\"' EXIT",
+		"base64 -d",
+		"patch -p1 --batch --forward --no-backup-if-mismatch -i \"$p\"",
+		"command -v patch",
+		"git apply --check \"$p\" && git apply \"$p\"",
+		"echo done > marker.txt",
+	} {
+		if !strings.Contains(cmdStr, want) {
+			t.Fatalf("apply command missing %q:\n%s", want, cmdStr)
+		}
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", cmdStr)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sh -c apply failed: %v\noutput:\n%s\ncommand:\n%s", err, out, cmdStr)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "world\n" {
+		t.Fatalf("patched file = %q, want %q", string(got), "world\n")
+	}
+	marker, err := os.ReadFile(filepath.Join(dir, "marker.txt"))
+	if err != nil {
+		t.Fatalf("postCmd marker not created: %v", err)
+	}
+	if string(marker) != "done\n" {
+		t.Fatalf("marker = %q, want %q", string(marker), "done\n")
+	}
+
+	if _, err := buildPatchApplyCommand(nil, ""); err == nil {
+		t.Fatal("expected error for empty patch")
+	}
+	if _, err := buildPatchApplyCommand([]byte("bad\x00patch"), ""); err == nil {
+		t.Fatal("expected error for NUL byte patch")
+	}
+}
