@@ -116,6 +116,10 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runRing(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "mcp":
 		return runMCP(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "handoff":
+		return runHandoff(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "schedule":
+		return runSchedule(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -143,6 +147,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  log       Print recent COMMITTED / SCAR ledger entries")
 	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
 	fmt.Fprintln(w, "  mcp       Run the built-in stdio MCP bridge (proposal-only tools)")
+	fmt.Fprintln(w, "  handoff   Inspect or perform agent-to-agent handoff via /v2/handoff")
+	fmt.Fprintln(w, "  schedule  Manage autonomous scheduled jobs via /v2/schedules")
 	fmt.Fprintln(w, "  version   Print version information")
 }
 

@@ -34,6 +34,9 @@ const els = {
   gatePill: document.getElementById("gate-pill"),
   branchesPollingPill: document.getElementById("branches-polling-pill"),
   branchesStrip: document.getElementById("branches-strip"),
+  schedulesStatus: document.getElementById("schedules-status"),
+  schedulesNotice: document.getElementById("schedules-notice"),
+  schedulesList: document.getElementById("schedules-list"),
   raceStatusPill: document.getElementById("race-status-pill"),
   raceForm: document.getElementById("race-form"),
   racePreset: document.getElementById("race-preset"),
@@ -740,7 +743,104 @@ async function handleDiscard(cand, btn, reason, repoDir) {
 }
 
 async function refreshAll() {
-  await Promise.all([loadStatus(), loadBranches(), loadPending(), loadLog()]);
+  await Promise.all([loadStatus(), loadBranches(), loadPending(), loadLog(), loadSchedules()]);
+}
+
+function renderSchedules(jobs) {
+  if (!els.schedulesList) {
+    return;
+  }
+  els.schedulesStatus.textContent = `${jobs.length} jobs`;
+  els.schedulesStatus.className = "pill";
+  els.schedulesList.replaceChildren();
+  if (jobs.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No scheduled jobs.";
+    els.schedulesList.appendChild(p);
+    return;
+  }
+  for (const job of jobs) {
+    const row = document.createElement("div");
+    row.className = "proposal";
+    const head = document.createElement("div");
+    head.className = "proposal-head";
+    const info = document.createElement("div");
+    const title = document.createElement("div");
+    title.className = "mono";
+    title.textContent = `${job.id || "(unnamed)"} · ${job.name || "schedule"}`;
+    const meta = document.createElement("div");
+    meta.className = "muted mono";
+    const interval = job.interval_seconds ?? 0;
+    meta.textContent = `every ${interval}s · runs ${job.run_count ?? 0} · ${job.last_status || "never run"} · enabled=${job.enabled ? "yes" : "no"}`;
+    info.append(title, meta);
+
+    const btn = document.createElement("button");
+    btn.className = "btn btn-secondary";
+    btn.type = "button";
+    btn.textContent = "Run Now";
+    btn.disabled = !job.id;
+    btn.addEventListener("click", () => handleRunSchedule(job.id, btn));
+
+    head.append(info, btn);
+    row.appendChild(head);
+    els.schedulesList.appendChild(row);
+  }
+}
+
+async function loadSchedules() {
+  if (!els.schedulesList) {
+    return;
+  }
+  try {
+    const jobs = await apiFetch(`/api/schedules${repoQuery()}`);
+    els.schedulesNotice.className = "muted hidden";
+    els.schedulesNotice.textContent = "";
+    renderSchedules(Array.isArray(jobs) ? jobs : []);
+  } catch (err) {
+    if (err.status === 403) {
+      els.schedulesStatus.textContent = "Admin only";
+      els.schedulesStatus.className = "pill";
+      els.schedulesNotice.className = "muted";
+      els.schedulesNotice.textContent = "Admin token required for schedules";
+      els.schedulesList.replaceChildren();
+      return;
+    }
+    els.schedulesStatus.textContent = "Error";
+    els.schedulesStatus.className = "pill";
+    els.schedulesList.replaceChildren();
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = `Schedules unavailable: ${err.message}`;
+    els.schedulesList.appendChild(p);
+  }
+}
+
+async function handleRunSchedule(jobID, btn) {
+  if (!jobID) {
+    return;
+  }
+  btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/schedules/run", {
+      method: "POST",
+      body: JSON.stringify({
+        repo_dir: state.repoDir,
+        job_id: jobID,
+      }),
+    });
+    showBanner(`Schedule ${res.id || jobID} ran: ${res.last_status || "ok"}`, "ok");
+    await refreshAll();
+  } catch (err) {
+    if (err.status === 403) {
+      els.schedulesNotice.className = "muted";
+      els.schedulesNotice.textContent = "Admin token required for schedules";
+    } else {
+      showBanner(`Schedule run failed: ${err.message}`, "err");
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 function renderRingSelect(rings) {

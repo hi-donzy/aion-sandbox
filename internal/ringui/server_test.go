@@ -584,3 +584,197 @@ func TestRingUIRaceComposeBranches(t *testing.T) {
 		}
 	}
 }
+
+func TestRingUISchedulesAndHandoff(t *testing.T) {
+	boled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/schedules":
+			if r.URL.Query().Get("repoDir") == "/forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for schedules"})
+				return
+			}
+			if got := r.URL.Query().Get("repoDir"); got != "/r" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected repoDir"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]client.CronJob{
+				{ID: "nightly", Name: "Nightly", IntervalSeconds: 3600, Enabled: true, RunCount: 3, LastStatus: "verified"},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/schedules/run":
+			var req client.RunScheduleRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.JobID == "forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for schedules"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.CronJob{
+				ID:         req.JobID,
+				Name:       "Nightly",
+				RunCount:   4,
+				LastStatus: "verified",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/handoff":
+			q := r.URL.Query()
+			if q.Get("taskID") == "forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for handoff inspection"})
+				return
+			}
+			if q.Get("repoDir") != "/r" || q.Get("taskID") != "t1" || q.Get("clearance") != "2" {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected handoff query"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.HandoffView{
+				TaskID:       "t1",
+				CursorSeq:    9,
+				MaxClearance: 3,
+				Facts:        []client.LogEntry{{Seq: 1, Kind: "FACT", Summary: "fact"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer boled.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: boled.URL, Token: "super-secret-bole-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ringui.NewServer(cli, "127.0.0.1:49990")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. GET /api/schedules happy path, method check, and 403 pass-through.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/schedules?repoDir=/r", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/schedules=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "super-secret-bole-token") {
+		t.Fatal("BOLE_TOKEN leaked in /api/schedules response")
+	}
+	var jobs []client.CronJob
+	if err := json.Unmarshal(rec.Body.Bytes(), &jobs); err != nil {
+		t.Fatalf("decode /api/schedules: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "nightly" || jobs[0].RunCount != 3 {
+		t.Fatalf("unexpected /api/schedules payload: %+v", jobs)
+	}
+
+	forbiddenReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/schedules?repoDir=/forbidden", nil)
+	forbiddenRec := httptest.NewRecorder()
+	h.ServeHTTP(forbiddenRec, forbiddenReq)
+	if forbiddenRec.Code != http.StatusForbidden || !strings.Contains(forbiddenRec.Body.String(), "AdminToken required") {
+		t.Fatalf("GET /api/schedules forbidden expected 403 pass-through, got %d body=%s", forbiddenRec.Code, forbiddenRec.Body.String())
+	}
+
+	postSchedules := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/schedules", nil)
+	postSchedules.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, postSchedules)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/schedules, got %d", rec.Code)
+	}
+
+	// 2. POST /api/schedules/run: happy path, validation, CSRF, and 403 pass-through.
+	runReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/schedules/run", strings.NewReader(`{"repo_dir":"/r","job_id":"nightly"}`))
+	runReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, runReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"run_count":4`) {
+		t.Fatalf("POST /api/schedules/run failed: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	badRun := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/schedules/run", strings.NewReader(`{"repo_dir":"/r","job_id":"  "}`))
+	badRun.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badRun)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/schedules/run empty job_id expected 400, got %d", rec.Code)
+	}
+
+	noOrigin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/schedules/run", strings.NewReader(`{"repo_dir":"/r","job_id":"nightly"}`))
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, noOrigin)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/schedules/run missing Origin expected 403, got %d", rec.Code)
+	}
+
+	runForbidden := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/schedules/run", strings.NewReader(`{"repo_dir":"/r","job_id":"forbidden"}`))
+	runForbidden.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, runForbidden)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AdminToken required") {
+		t.Fatalf("POST /api/schedules/run forbidden expected 403 pass-through, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. GET /api/handoff: happy path, validation, method check, and 403 pass-through.
+	handoffReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/handoff?repoDir=/r&taskID=t1&clearance=2", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, handoffReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/handoff=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var view client.HandoffView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode /api/handoff: %v", err)
+	}
+	if view.TaskID != "t1" || view.CursorSeq != 9 || view.MaxClearance != 3 || len(view.Facts) != 1 {
+		t.Fatalf("unexpected /api/handoff payload: %+v", view)
+	}
+
+	badClearance := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/handoff?repoDir=/r&taskID=t1&clearance=-1", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, badClearance)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("GET /api/handoff negative clearance expected 400, got %d", rec.Code)
+	}
+
+	handoffForbidden := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/handoff?repoDir=/r&taskID=forbidden", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, handoffForbidden)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AdminToken required") {
+		t.Fatalf("GET /api/handoff forbidden expected 403 pass-through, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	postHandoff := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/handoff", nil)
+	postHandoff.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, postHandoff)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/handoff, got %d", rec.Code)
+	}
+
+	// 4. Embedded UI contains schedules panel hooks and graceful 403 notice, zero innerHTML.
+	idxReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, idxReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Autonomous Schedules") {
+		t.Fatalf("embedded index.html missing Autonomous Schedules panel: code=%d", rec.Code)
+	}
+	appReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/app.js", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, appReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js status=%d", rec.Code)
+	}
+	appJS := rec.Body.String()
+	if strings.Contains(appJS, "innerHTML") {
+		t.Fatal("app.js must not use innerHTML")
+	}
+	for _, want := range []string{"/api/schedules", "/api/schedules/run", "Run Now", "Admin token required for schedules"} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}
