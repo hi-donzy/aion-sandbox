@@ -114,6 +114,8 @@ func runCLI(ctx context.Context, args []string, getenv func(string) string, stdo
 		return runLog(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "ring":
 		return runRing(ctx, subArgs, shared, getenv, stdout, stderr)
+	case "mcp":
+		return runMCP(ctx, subArgs, shared, getenv, stdout, stderr)
 	case "help", "-h", "--help":
 		printUsage(stdout)
 		return 0
@@ -140,6 +142,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  discard   Discard a pending candidate branch and record a Scar")
 	fmt.Fprintln(w, "  log       Print recent COMMITTED / SCAR ledger entries")
 	fmt.Fprintln(w, "  ring      Start the local loopback Secure Context Ring UI server")
+	fmt.Fprintln(w, "  mcp       Run the built-in stdio MCP bridge (proposal-only tools)")
 	fmt.Fprintln(w, "  version   Print version information")
 }
 
