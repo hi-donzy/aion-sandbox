@@ -1,6 +1,7 @@
 package client
 
 import (
+	"encoding/json"
 	"fmt"
 	"time"
 )
@@ -390,6 +391,108 @@ type ComposeResponse struct {
 	BranchID string      `json:"branch_id,omitempty"`
 	Proof    *JudgeProof `json:"proof,omitempty"`
 	Scar     *Scar       `json:"scar,omitempty"`
+}
+
+// HandoffView mirrors GET /v2/handoff from boled.
+type HandoffView struct {
+	TaskID       string     `json:"task_id"`
+	CursorSeq    uint64     `json:"cursor_seq"`
+	MaxClearance int        `json:"max_clearance"`
+	Facts        []LogEntry `json:"facts"`
+	Scars        []LogEntry `json:"scars"`
+	PendingActs  []LogEntry `json:"pending_actions"`
+}
+
+// HandoffRequest is the payload for POST /v2/handoff.
+type HandoffRequest struct {
+	RepoDir     string `json:"repo_dir"`
+	GoalID      string `json:"goal_id"`
+	FromAgent   string `json:"from_agent,omitempty"`
+	ToAgent     string `json:"to_agent"`
+	ToClearance int    `json:"to_clearance"`
+	NewBranchID string `json:"new_branch_id,omitempty"`
+	ImageName   string `json:"image_name,omitempty"`
+	Command     string `json:"command,omitempty"`
+}
+
+// HandoffReceipt is the structured handoff receipt returned by POST /v2/handoff.
+type HandoffReceipt struct {
+	GoalID         string `json:"goal_id"`
+	FromAgent      string `json:"from_agent"`
+	ToAgent        string `json:"to_agent"`
+	Generation     int    `json:"generation"`
+	NewBranchID    string `json:"new_branch_id"`
+	MemoryDir      string `json:"memory_dir"`
+	TaintWatermark int    `json:"taint_watermark"`
+	StepsRemaining int    `json:"steps_remaining"`
+	LogCursorSeq   uint64 `json:"log_cursor_seq"`
+}
+
+// HandoffResponse is the payload returned by POST /v2/handoff.
+type HandoffResponse struct {
+	Status   string         `json:"status"`
+	BranchID string         `json:"branch_id,omitempty"`
+	Driver   string         `json:"driver,omitempty"`
+	Handoff  HandoffReceipt `json:"handoff"`
+	Output   string         `json:"output,omitempty"`
+	Proof    *JudgeProof    `json:"proof,omitempty"`
+	Scar     *Scar          `json:"scar,omitempty"`
+	Error    string         `json:"error,omitempty"`
+}
+
+// CronJob mirrors a scheduled job managed via /v2/schedules.
+type CronJob struct {
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	IntervalSeconds int       `json:"interval_seconds"`
+	ImageName       string    `json:"image_name"`
+	Command         string    `json:"command"`
+	Goal            Goal      `json:"goal"`
+	Enabled         bool      `json:"enabled"`
+	RunCount        int       `json:"run_count"`
+	LastRunAt       time.Time `json:"last_run_at,omitempty"`
+	LastStatus      string    `json:"last_status,omitempty"`
+	LastSummary     string    `json:"last_summary,omitempty"`
+}
+
+// AddScheduleRequest is the payload for POST /v2/schedules.
+type AddScheduleRequest struct {
+	RepoDir string  `json:"repo_dir"`
+	Job     CronJob `json:"job"`
+}
+
+// RunScheduleRequest is the payload for POST /v2/schedules/run.
+type RunScheduleRequest struct {
+	RepoDir string `json:"repo_dir"`
+	JobID   string `json:"job_id"`
+}
+
+// GateStageRequest is the payload for POST /v2/gate/stage.
+type GateStageRequest struct {
+	RepoDir   string          `json:"repo_dir"`
+	BoxID     string          `json:"box_id"`
+	Connector string          `json:"connector"`
+	Operation string          `json:"operation"`
+	Target    string          `json:"target"`
+	SlotKey   string          `json:"slot_key,omitempty"`
+	Payload   json.RawMessage `json:"payload"`
+}
+
+// GateDraft mirrors a staged gate draft returned by POST /v2/gate/stage.
+type GateDraft struct {
+	ID             string            `json:"id"`
+	Seq            uint64            `json:"seq,omitempty"`
+	BoxID          string            `json:"box_id"`
+	Connector      string            `json:"connector"`
+	Operation      string            `json:"operation"`
+	Target         string            `json:"target"`
+	SlotKey        string            `json:"slot_key,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	PayloadSHA256  string            `json:"payload_sha256"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	Status         string            `json:"status"`
+	Receipt        string            `json:"receipt,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
 }
 
 // APIError represents an HTTP error response from boled.

@@ -3,8 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,8 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -374,4 +378,144 @@ func (c *Client) Compose(ctx context.Context, req ComposeRequest) (*ComposeRespo
 		return nil, err
 	}
 	return &out, nil
+}
+
+// HandoffInspect queries GET /v2/handoff to inspect the handoff view for a task.
+func (c *Client) HandoffInspect(ctx context.Context, repoDir, taskID string, clearance int) (*HandoffView, error) {
+	if clearance < 0 {
+		return nil, errors.New("client: clearance must be >= 0")
+	}
+	q := url.Values{}
+	if repoDir != "" {
+		q.Set("repoDir", repoDir)
+	}
+	if taskID != "" {
+		q.Set("taskID", taskID)
+	}
+	q.Set("clearance", strconv.Itoa(clearance))
+	var out HandoffView
+	if err := c.doJSON(ctx, http.MethodGet, "/v2/handoff?"+q.Encode(), nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Handoff submits POST /v2/handoff to hand a goal off to another agent.
+func (c *Client) Handoff(ctx context.Context, req HandoffRequest) (*HandoffResponse, error) {
+	if strings.TrimSpace(req.GoalID) == "" {
+		return nil, errors.New("client: goal_id is required")
+	}
+	if strings.TrimSpace(req.ToAgent) == "" {
+		return nil, errors.New("client: to_agent is required")
+	}
+	if req.ToClearance < 0 {
+		return nil, errors.New("client: to_clearance must be >= 0")
+	}
+	var out HandoffResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/handoff", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListSchedules queries GET /v2/schedules.
+func (c *Client) ListSchedules(ctx context.Context, repoDir string) ([]CronJob, error) {
+	path := "/v2/schedules"
+	if repoDir != "" {
+		path += "?repoDir=" + url.QueryEscape(repoDir)
+	}
+	var out []CronJob
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// AddSchedule submits POST /v2/schedules to register a cron job.
+func (c *Client) AddSchedule(ctx context.Context, req AddScheduleRequest) (*CronJob, error) {
+	if strings.TrimSpace(req.Job.Command) == "" {
+		return nil, errors.New("client: schedule job command is required")
+	}
+	if req.Job.IntervalSeconds <= 0 {
+		return nil, errors.New("client: schedule job interval_seconds must be > 0")
+	}
+	var out CronJob
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/schedules", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// RunSchedule submits POST /v2/schedules/run to trigger a scheduled job immediately.
+func (c *Client) RunSchedule(ctx context.Context, req RunScheduleRequest) (*CronJob, error) {
+	if strings.TrimSpace(req.JobID) == "" {
+		return nil, errors.New("client: job_id is required")
+	}
+	var out CronJob
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/schedules/run", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GateStage submits POST /v2/gate/stage to stage a gated outbox draft.
+func (c *Client) GateStage(ctx context.Context, req GateStageRequest) (*GateDraft, error) {
+	if strings.TrimSpace(req.BoxID) == "" {
+		return nil, errors.New("client: box_id is required")
+	}
+	if strings.TrimSpace(req.Connector) == "" {
+		return nil, errors.New("client: connector is required")
+	}
+	if strings.TrimSpace(req.Operation) == "" {
+		return nil, errors.New("client: operation is required")
+	}
+	if strings.TrimSpace(req.Target) == "" {
+		return nil, errors.New("client: target is required")
+	}
+	trimmedPayload := bytes.TrimSpace(req.Payload)
+	if len(trimmedPayload) == 0 || bytes.Equal(trimmedPayload, []byte("null")) {
+		return nil, errors.New("client: payload must be a non-empty JSON value")
+	}
+	if !json.Valid(trimmedPayload) {
+		return nil, errors.New("client: payload must be valid JSON")
+	}
+	req.Payload = json.RawMessage(trimmedPayload)
+	var out GateDraft
+	if err := c.doJSON(ctx, http.MethodPost, "/v2/gate/stage", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// IsForbidden reports whether err wraps an *APIError with HTTP 403 Forbidden.
+func IsForbidden(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden
+}
+
+// VerifyDiffDigest recomputes the canonical diff digest byte-for-byte matching
+// boled and fails closed on any mismatch.
+func VerifyDiffDigest(resp *DiffResponse) error {
+	if resp == nil {
+		return errors.New("client: nil diff response")
+	}
+	expected := strings.ToLower(strings.TrimSpace(resp.DiffDigest))
+	if expected == "" {
+		return errors.New("client: diff response is missing diff_digest")
+	}
+	files := make([]FileDiffView, len(resp.Files))
+	copy(files, resp.Files)
+	sort.SliceStable(files, func(i, j int) bool {
+		return files[i].Path < files[j].Path
+	})
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s\n", resp.Base)
+	for _, f := range files {
+		fmt.Fprintf(h, "%s:%s:%s\n", f.Op, filepath.ToSlash(f.Path), f.SHA256)
+	}
+	actual := hex.EncodeToString(h.Sum(nil))
+	if actual != expected {
+		return fmt.Errorf("client: diff_digest mismatch: computed %s, response %s", actual, expected)
+	}
+	return nil
 }

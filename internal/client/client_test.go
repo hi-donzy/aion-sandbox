@@ -5,12 +5,15 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
@@ -722,5 +725,459 @@ func TestRuleSuiteAndJudgeProofContractJSON(t *testing.T) {
 		if strings.Contains(string(emptyProofJSON), unwanted) {
 			t.Fatalf("expected %q to be omitted, got %s", unwanted, emptyProofJSON)
 		}
+	}
+}
+
+func TestClientHandoffInspectAndHandoff(t *testing.T) {
+	var inspectHits, handoffHits int
+	var lastHandoff client.HandoffRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/handoff":
+			inspectHits++
+			q := r.URL.Query()
+			if q.Get("taskID") == "forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for handoff inspection"})
+				return
+			}
+			if got := q.Get("repoDir"); got != "/repo with spaces" {
+				t.Errorf("unexpected repoDir query param: %q", got)
+			}
+			if got := q.Get("taskID"); got != "task-1" {
+				t.Errorf("unexpected taskID query param: %q", got)
+			}
+			if got := q.Get("clearance"); got != "2" {
+				t.Errorf("unexpected clearance query param: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode(client.HandoffView{
+				TaskID:       "task-1",
+				CursorSeq:    17,
+				MaxClearance: 3,
+				Facts:        []client.LogEntry{{Seq: 10, Kind: "FACT", Summary: "fact"}},
+				Scars:        []client.LogEntry{{Seq: 11, Kind: "SCAR", Summary: "scar"}},
+				PendingActs:  []client.LogEntry{{Seq: 12, Kind: "PENDING", Summary: "pending"}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/handoff":
+			handoffHits++
+			var req client.HandoffRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			lastHandoff = req
+			_ = json.NewEncoder(w).Encode(client.HandoffResponse{
+				Status:   "verified",
+				BranchID: "box-handoff-1",
+				Driver:   "microvm",
+				Handoff: client.HandoffReceipt{
+					GoalID:         req.GoalID,
+					FromAgent:      req.FromAgent,
+					ToAgent:        req.ToAgent,
+					Generation:     2,
+					NewBranchID:    "box-handoff-1",
+					MemoryDir:      "/memory/task-1",
+					TaintWatermark: 1,
+					StepsRemaining: 30,
+					LogCursorSeq:   42,
+				},
+				Proof: &client.JudgeProof{Base: "base-0", ProposalDigest: "prop-1"},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Negative clearance rejected client-side without hitting the server.
+	if _, err := cli.HandoffInspect(ctx, "/repo", "task-1", -1); err == nil {
+		t.Fatal("expected error for negative clearance")
+	}
+	if inspectHits != 0 {
+		t.Fatalf("expected 0 inspect server hits for invalid clearance, got %d", inspectHits)
+	}
+
+	// Inspect happy path.
+	view, err := cli.HandoffInspect(ctx, "/repo with spaces", "task-1", 2)
+	if err != nil {
+		t.Fatalf("HandoffInspect: %v", err)
+	}
+	if view.TaskID != "task-1" || view.CursorSeq != 17 || view.MaxClearance != 3 ||
+		len(view.Facts) != 1 || len(view.Scars) != 1 || len(view.PendingActs) != 1 {
+		t.Fatalf("unexpected HandoffView: %+v", view)
+	}
+
+	// Inspect 403 surfaces as *APIError and IsForbidden.
+	_, err = cli.HandoffInspect(ctx, "/repo", "forbidden", 0)
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 APIError, got %v", err)
+	}
+	if !client.IsForbidden(err) {
+		t.Fatal("expected IsForbidden to be true for 403 APIError")
+	}
+	if client.IsForbidden(nil) {
+		t.Fatal("expected IsForbidden to be false for nil")
+	}
+	if client.IsForbidden(errors.New("plain error")) {
+		t.Fatal("expected IsForbidden to be false for non-APIError")
+	}
+
+	// Handoff validation fails closed without hitting server.
+	if _, err := cli.Handoff(ctx, client.HandoffRequest{ToAgent: "agent-b", ToClearance: 0}); err == nil {
+		t.Fatal("expected error for missing goal_id")
+	}
+	if _, err := cli.Handoff(ctx, client.HandoffRequest{GoalID: "goal-1", ToClearance: 0}); err == nil {
+		t.Fatal("expected error for missing to_agent")
+	}
+	if _, err := cli.Handoff(ctx, client.HandoffRequest{GoalID: "goal-1", ToAgent: "agent-b", ToClearance: -1}); err == nil {
+		t.Fatal("expected error for negative to_clearance")
+	}
+	if handoffHits != 0 {
+		t.Fatalf("expected 0 handoff server hits for invalid input, got %d", handoffHits)
+	}
+
+	// Handoff happy path.
+	resp, err := cli.Handoff(ctx, client.HandoffRequest{
+		RepoDir:     "/repo",
+		GoalID:      "goal-1",
+		FromAgent:   "agent-a",
+		ToAgent:     "agent-b",
+		ToClearance: 2,
+		NewBranchID: "box-handoff-1",
+		ImageName:   "dev-alpine",
+		Command:     "echo hi",
+	})
+	if err != nil {
+		t.Fatalf("Handoff: %v", err)
+	}
+	if lastHandoff.GoalID != "goal-1" || lastHandoff.ToAgent != "agent-b" || lastHandoff.ToClearance != 2 {
+		t.Fatalf("unexpected HandoffRequest sent: %+v", lastHandoff)
+	}
+	if resp.Status != "verified" || resp.Handoff.Generation != 2 || resp.Handoff.LogCursorSeq != 42 || resp.Proof == nil {
+		t.Fatalf("unexpected HandoffResponse: %+v", resp)
+	}
+}
+
+func TestClientSchedulesAndGateStage(t *testing.T) {
+	var listHits, addHits, runHits, stageHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/schedules":
+			listHits++
+			if r.URL.Query().Get("repoDir") == "/forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for schedules"})
+				return
+			}
+			if got := r.URL.Query().Get("repoDir"); got != "/repo/path" {
+				t.Errorf("unexpected repoDir query param: %q", got)
+			}
+			_ = json.NewEncoder(w).Encode([]client.CronJob{
+				{
+					ID:              "nightly",
+					Name:            "Nightly",
+					IntervalSeconds: 3600,
+					ImageName:       "dev-alpine",
+					Command:         "go test ./...",
+					Enabled:         true,
+					RunCount:        4,
+					LastStatus:      "verified",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/schedules":
+			addHits++
+			var req client.AddScheduleRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.RepoDir != "/repo/path" || req.Job.Command != "go test ./..." || req.Job.IntervalSeconds != 60 {
+				t.Errorf("unexpected AddScheduleRequest: %+v", req)
+			}
+			job := req.Job
+			job.ID = "job-new"
+			_ = json.NewEncoder(w).Encode(job)
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/schedules/run":
+			runHits++
+			var req client.RunScheduleRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.JobID == "forbidden" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.CronJob{
+				ID:         req.JobID,
+				Name:       "Nightly",
+				RunCount:   5,
+				LastStatus: "verified",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/stage":
+			stageHits++
+			var req client.GateStageRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if req.BoxID != "box-1" || req.Connector != "email" || req.Operation != "send" ||
+				req.Target != "alice@example.com" || req.SlotKey != "slot-1" {
+				t.Errorf("unexpected GateStageRequest: %+v", req)
+			}
+			if string(req.Payload) != `{"subject":"hi"}` {
+				t.Errorf("unexpected payload: %s", req.Payload)
+			}
+			_ = json.NewEncoder(w).Encode(client.GateDraft{
+				ID:             "draft-1",
+				Seq:            7,
+				BoxID:          req.BoxID,
+				Connector:      req.Connector,
+				Operation:      req.Operation,
+				Target:         req.Target,
+				SlotKey:        req.SlotKey,
+				IdempotencyKey: "idem-1",
+				PayloadSHA256:  "payload-sha",
+				Metadata:       map[string]string{"source": "test"},
+				Status:         "staged",
+				Receipt:        "rcpt-1",
+				CreatedAt:      time.Now().UTC(),
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// ListSchedules happy path + 403.
+	jobs, err := cli.ListSchedules(ctx, "/repo/path")
+	if err != nil {
+		t.Fatalf("ListSchedules: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != "nightly" || jobs[0].RunCount != 4 {
+		t.Fatalf("unexpected schedules: %+v", jobs)
+	}
+	_, err = cli.ListSchedules(ctx, "/forbidden")
+	if !client.IsForbidden(err) {
+		t.Fatalf("expected forbidden error for /forbidden schedules, got %v", err)
+	}
+
+	// AddSchedule validation fails closed without hitting server.
+	if _, err := cli.AddSchedule(ctx, client.AddScheduleRequest{RepoDir: "/repo/path", Job: client.CronJob{IntervalSeconds: 60}}); err == nil {
+		t.Fatal("expected error for missing command")
+	}
+	if _, err := cli.AddSchedule(ctx, client.AddScheduleRequest{RepoDir: "/repo/path", Job: client.CronJob{Command: "true", IntervalSeconds: 0}}); err == nil {
+		t.Fatal("expected error for non-positive interval")
+	}
+	if addHits != 0 {
+		t.Fatalf("expected 0 add schedule hits for invalid input, got %d", addHits)
+	}
+	added, err := cli.AddSchedule(ctx, client.AddScheduleRequest{
+		RepoDir: "/repo/path",
+		Job: client.CronJob{
+			Name:            "Nightly",
+			IntervalSeconds: 60,
+			Command:         "go test ./...",
+			Enabled:         true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddSchedule: %v", err)
+	}
+	if added.ID != "job-new" || added.IntervalSeconds != 60 {
+		t.Fatalf("unexpected added job: %+v", added)
+	}
+
+	// RunSchedule validation + happy path + 403.
+	if _, err := cli.RunSchedule(ctx, client.RunScheduleRequest{RepoDir: "/repo/path", JobID: "  "}); err == nil {
+		t.Fatal("expected error for empty job_id")
+	}
+	if runHits != 0 {
+		t.Fatalf("expected 0 run schedule hits for invalid input, got %d", runHits)
+	}
+	ran, err := cli.RunSchedule(ctx, client.RunScheduleRequest{RepoDir: "/repo/path", JobID: "nightly"})
+	if err != nil {
+		t.Fatalf("RunSchedule: %v", err)
+	}
+	if ran.ID != "nightly" || ran.RunCount != 5 {
+		t.Fatalf("unexpected ran job: %+v", ran)
+	}
+	if _, err := cli.RunSchedule(ctx, client.RunScheduleRequest{RepoDir: "/repo/path", JobID: "forbidden"}); !client.IsForbidden(err) {
+		t.Fatalf("expected forbidden error for forbidden run, got %v", err)
+	}
+
+	// GateStage validation fails closed without hitting server.
+	validPayload := json.RawMessage(`{"subject":"hi"}`)
+	invalidCases := []client.GateStageRequest{
+		{RepoDir: "/repo", Connector: "email", Operation: "send", Target: "a", Payload: validPayload},
+		{RepoDir: "/repo", BoxID: "box-1", Operation: "send", Target: "a", Payload: validPayload},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Target: "a", Payload: validPayload},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Operation: "send", Payload: validPayload},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Operation: "send", Target: "a", Payload: nil},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Operation: "send", Target: "a", Payload: json.RawMessage("   ")},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Operation: "send", Target: "a", Payload: json.RawMessage("null")},
+		{RepoDir: "/repo", BoxID: "box-1", Connector: "email", Operation: "send", Target: "a", Payload: json.RawMessage(`{"broken":`)},
+	}
+	for i, req := range invalidCases {
+		if _, err := cli.GateStage(ctx, req); err == nil {
+			t.Fatalf("case %d: expected validation error for %+v", i, req)
+		}
+	}
+	if stageHits != 0 {
+		t.Fatalf("expected 0 gate stage hits for invalid input, got %d", stageHits)
+	}
+	draft, err := cli.GateStage(ctx, client.GateStageRequest{
+		RepoDir:   "/repo",
+		BoxID:     "box-1",
+		Connector: "email",
+		Operation: "send",
+		Target:    "alice@example.com",
+		SlotKey:   "slot-1",
+		Payload:   validPayload,
+	})
+	if err != nil {
+		t.Fatalf("GateStage: %v", err)
+	}
+	if draft.ID != "draft-1" || draft.Seq != 7 || draft.PayloadSHA256 != "payload-sha" ||
+		draft.Metadata["source"] != "test" || draft.Status != "staged" || draft.Receipt != "rcpt-1" {
+		t.Fatalf("unexpected GateDraft: %+v", draft)
+	}
+}
+
+func computeDiffDigest(base string, files []client.FileDiffView) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "base=%s\n", base)
+	for _, f := range files {
+		fmt.Fprintf(h, "%s:%s:%s\n", f.Op, filepath.ToSlash(f.Path), f.SHA256)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestVerifyDiffDigest(t *testing.T) {
+	files := []client.FileDiffView{
+		{Path: "z/last.go", Op: "add", SHA256: "sha-z"},
+		{Path: "a/first.go", Op: "modify", SHA256: "sha-a"},
+		{Path: `dir\win.txt`, Op: "delete", SHA256: "sha-w"},
+	}
+	// Canonical digest hashes files sorted ascending by path with slash-normalized paths.
+	canonical := []client.FileDiffView{
+		{Path: "a/first.go", Op: "modify", SHA256: "sha-a"},
+		{Path: `dir\win.txt`, Op: "delete", SHA256: "sha-w"},
+		{Path: "z/last.go", Op: "add", SHA256: "sha-z"},
+	}
+	digest := computeDiffDigest("base-abc", canonical)
+
+	resp := &client.DiffResponse{
+		Base:       "base-abc",
+		DiffDigest: "  " + strings.ToUpper(digest) + " \n",
+		Files:      files,
+	}
+	if err := client.VerifyDiffDigest(resp); err != nil {
+		t.Fatalf("VerifyDiffDigest matching digest failed: %v", err)
+	}
+
+	// VerifyDiffDigest must not mutate the caller's file ordering.
+	if resp.Files[0].Path != "z/last.go" {
+		t.Fatal("VerifyDiffDigest mutated response files slice order")
+	}
+
+	// Tampered file digest fails closed.
+	tampered := *resp
+	tampered.Files = append([]client.FileDiffView(nil), files...)
+	tampered.Files[0].SHA256 = "evil"
+	if err := client.VerifyDiffDigest(&tampered); err == nil {
+		t.Fatal("expected mismatch error for tampered file sha256")
+	}
+
+	// Tampered base fails closed.
+	tamperedBase := *resp
+	tamperedBase.Base = "base-evil"
+	if err := client.VerifyDiffDigest(&tamperedBase); err == nil {
+		t.Fatal("expected mismatch error for tampered base")
+	}
+
+	// Tampered op fails closed.
+	tamperedOp := *resp
+	tamperedOp.Files = append([]client.FileDiffView(nil), files...)
+	tamperedOp.Files[0].Op = "modify"
+	if err := client.VerifyDiffDigest(&tamperedOp); err == nil {
+		t.Fatal("expected mismatch error for tampered op")
+	}
+
+	// Missing/empty digest or nil response fails closed.
+	if err := client.VerifyDiffDigest(nil); err == nil {
+		t.Fatal("expected error for nil response")
+	}
+	if err := client.VerifyDiffDigest(&client.DiffResponse{Base: "base-abc"}); err == nil {
+		t.Fatal("expected error for missing diff_digest")
+	}
+	if err := client.VerifyDiffDigest(&client.DiffResponse{Base: "base-abc", DiffDigest: "   "}); err == nil {
+		t.Fatal("expected error for whitespace diff_digest")
+	}
+}
+
+func TestHandoffScheduleGateWireContractJSON(t *testing.T) {
+	req := client.HandoffRequest{
+		RepoDir:     "/repo",
+		GoalID:      "goal-1",
+		ToAgent:     "agent-b",
+		ToClearance: 1,
+	}
+	b, err := json.Marshal(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "from_agent") || strings.Contains(string(b), "new_branch_id") || strings.Contains(string(b), "image_name") || strings.Contains(string(b), "command") {
+		t.Fatalf("expected omitempty handoff fields to be absent: %s", b)
+	}
+	for _, want := range []string{`"repo_dir":"/repo"`, `"goal_id":"goal-1"`, `"to_agent":"agent-b"`, `"to_clearance":1`} {
+		if !strings.Contains(string(b), want) {
+			t.Fatalf("HandoffRequest JSON missing %s: %s", want, b)
+		}
+	}
+
+	stage := client.GateStageRequest{
+		RepoDir:   "/repo",
+		BoxID:     "box-1",
+		Connector: "email",
+		Operation: "send",
+		Target:    "a@example.com",
+		Payload:   json.RawMessage(`{"k":1}`),
+	}
+	sb, err := json.Marshal(stage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"payload":{"k":1}`, `"box_id":"box-1"`, `"connector":"email"`, `"operation":"send"`, `"target":"a@example.com"`} {
+		if !strings.Contains(string(sb), want) {
+			t.Fatalf("GateStageRequest JSON missing %s: %s", want, sb)
+		}
+	}
+	if strings.Contains(string(sb), "slot_key") {
+		t.Fatalf("expected omitempty slot_key to be absent: %s", sb)
+	}
+
+	// HandoffView response decoding.
+	raw := `{"task_id":"t1","cursor_seq":9,"max_clearance":2,"facts":[{"seq":1,"kind":"FACT","summary":"f","taint_level":0,"prev_hash":"p","entry_hash":"e","created_at":"2026-01-01T00:00:00Z"}],"scars":[],"pending_actions":[]}`
+	var view client.HandoffView
+	if err := json.Unmarshal([]byte(raw), &view); err != nil {
+		t.Fatal(err)
+	}
+	if view.TaskID != "t1" || view.CursorSeq != 9 || view.MaxClearance != 2 || len(view.Facts) != 1 || view.Facts[0].Seq != 1 {
+		t.Fatalf("unexpected HandoffView decode: %+v", view)
 	}
 }
