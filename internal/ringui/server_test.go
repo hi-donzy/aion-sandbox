@@ -772,7 +772,11 @@ func TestRingUISchedulesAndHandoff(t *testing.T) {
 	if strings.Contains(appJS, "innerHTML") {
 		t.Fatal("app.js must not use innerHTML")
 	}
-	for _, want := range []string{"/api/schedules", "/api/schedules/run", "Run Now", "Admin token required for schedules"} {
+	for _, want := range []string{
+		"/api/schedules", "/api/schedules/run", "Run Now", "Admin token required for schedules",
+		"schedulesReqSeq", "runScheduleNow(job.id, repoDir, btn)",
+		`res.last_status === "verified"`, "repoDir === state.repoDir",
+	} {
 		if !strings.Contains(appJS, want) {
 			t.Fatalf("app.js missing %q", want)
 		}

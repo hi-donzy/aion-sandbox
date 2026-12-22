@@ -92,6 +92,30 @@ func runHandoff(ctx context.Context, args []string, shared sharedFlags, getenv f
 		Command:     agentCmd,
 	})
 	if err != nil {
+		if resp != nil && resp.Handoff.NewBranchID != "" {
+			if jsonOut {
+				enc := json.NewEncoder(stdout)
+				enc.SetIndent("", "  ")
+				if encErr := enc.Encode(resp); encErr != nil {
+					fmt.Fprintf(stderr, "error: encode json: %v\n", encErr)
+					return 1
+				}
+				fmt.Fprintf(stderr, "warning: handoff completed (new_branch_id=%s) but follow-up step failed: %v; do not retry handoff blindly\n", resp.Handoff.NewBranchID, err)
+				return 1
+			}
+			h := resp.Handoff
+			fmt.Fprintf(stdout, "status:          %s\n", resp.Status)
+			fmt.Fprintf(stdout, "goal_id:         %s\n", h.GoalID)
+			fmt.Fprintf(stdout, "new_branch_id:   %s\n", h.NewBranchID)
+			fmt.Fprintf(stdout, "generation:      %d\n", h.Generation)
+			fmt.Fprintf(stdout, "steps_remaining: %d\n", h.StepsRemaining)
+			fmt.Fprintf(stdout, "memory_dir:      %s\n", h.MemoryDir)
+			if strings.TrimSpace(resp.Output) != "" {
+				fmt.Fprintf(stdout, "output:\n%s\n", strings.TrimSpace(resp.Output))
+			}
+			fmt.Fprintf(stderr, "warning: handoff completed (new_branch_id=%s) but follow-up step failed: %v; do not retry handoff blindly\n", h.NewBranchID, err)
+			return 1
+		}
 		fmt.Fprintf(stderr, "error: handoff failed: %v\n", err)
 		var apiErr *client.APIError
 		if errors.As(err, &apiErr) && strings.TrimSpace(apiErr.Output) != "" {
@@ -485,11 +509,16 @@ func runScheduleRun(ctx context.Context, args []string, shared sharedFlags, gete
 		return 1
 	}
 
+	// Strict equality (no trimming), matching the Ring UI's res.last_status === "verified".
+	rawStatus := job.LastStatus
 	if jsonOut {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(job); err != nil {
 			fmt.Fprintf(stderr, "error: encode json: %v\n", err)
+			return 1
+		}
+		if rawStatus != "verified" {
 			return 1
 		}
 		return 0
@@ -499,7 +528,7 @@ func runScheduleRun(ctx context.Context, args []string, shared sharedFlags, gete
 	if !job.LastRunAt.IsZero() {
 		lastRun = job.LastRunAt.UTC().Format(time.RFC3339)
 	}
-	lastStatus := strings.TrimSpace(job.LastStatus)
+	lastStatus := strings.TrimSpace(rawStatus)
 	if lastStatus == "" {
 		lastStatus = "-"
 	}
@@ -508,8 +537,21 @@ func runScheduleRun(ctx context.Context, args []string, shared sharedFlags, gete
 	fmt.Fprintf(stdout, "run_count:  %d\n", job.RunCount)
 	fmt.Fprintf(stdout, "last_run:   %s\n", lastRun)
 	fmt.Fprintf(stdout, "status:     %s\n", lastStatus)
-	if strings.TrimSpace(job.LastSummary) != "" {
-		fmt.Fprintf(stdout, "summary:    %s\n", strings.TrimSpace(job.LastSummary))
+	summary := strings.TrimSpace(job.LastSummary)
+	if summary != "" {
+		fmt.Fprintf(stdout, "summary:    %s\n", summary)
+	}
+	if rawStatus != "verified" {
+		statusDesc := strings.TrimSpace(rawStatus)
+		if statusDesc == "" {
+			statusDesc = "unknown"
+		}
+		if summary != "" {
+			fmt.Fprintf(stderr, "error: schedule %s failed: %s (%s)\n", job.ID, statusDesc, summary)
+		} else {
+			fmt.Fprintf(stderr, "error: schedule %s failed: %s\n", job.ID, statusDesc)
+		}
+		return 1
 	}
 	return 0
 }

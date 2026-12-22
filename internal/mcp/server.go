@@ -22,6 +22,7 @@ const (
 	serverName      = "aion-sandbox-mcp"
 
 	codeParseError     = -32700
+	codeInvalidRequest = -32600
 	codeMethodNotFound = -32601
 	codeInvalidParams  = -32602
 )
@@ -162,6 +163,18 @@ func (s *Server) handleLine(ctx context.Context, line []byte, out io.Writer) err
 		})
 	}
 
+	if reason := validateEnvelope(req); reason != "" {
+		respID := req.ID
+		if !isValidRPCID(respID) {
+			respID = nil
+		}
+		return writeResponse(out, rpcResponse{
+			JSONRPC: "2.0",
+			ID:      respID,
+			Error:   &rpcError{Code: codeInvalidRequest, Message: "Invalid Request", Data: reason},
+		})
+	}
+
 	// Notifications (missing or null id) never receive a response.
 	if isNotificationID(req.ID) {
 		return nil
@@ -209,6 +222,31 @@ func (s *Server) handleLine(ctx context.Context, line []byte, out io.Writer) err
 func isNotificationID(id json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(id)
 	return len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null"))
+}
+
+func isValidRPCID(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return true
+	}
+	if trimmed[0] == '"' {
+		return true
+	}
+	var num json.Number
+	return json.Unmarshal(trimmed, &num) == nil
+}
+
+func validateEnvelope(req rpcRequest) string {
+	if req.JSONRPC != "2.0" {
+		return `jsonrpc must be "2.0"`
+	}
+	if strings.TrimSpace(req.Method) == "" {
+		return "method is required"
+	}
+	if !isValidRPCID(req.ID) {
+		return "id must be a string, number, or null"
+	}
+	return ""
 }
 
 func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest, out io.Writer) error {
@@ -262,11 +300,15 @@ func (s *Server) handleToolsCall(ctx context.Context, req rpcRequest, out io.Wri
 				Error:   &rpcError{Code: codeInvalidParams, Message: "Invalid params", Data: pe.Error()},
 			})
 		}
+		text := err.Error()
+		if partial, ok := result.(string); ok && strings.TrimSpace(partial) != "" {
+			text = partial + "\n" + text
+		}
 		return writeResponse(out, rpcResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result: toolCallResult{
-				Content: []toolContent{{Type: "text", Text: err.Error()}},
+				Content: []toolContent{{Type: "text", Text: text}},
 				IsError: true,
 			},
 		})
@@ -831,7 +873,7 @@ func (s *Server) toolHandoff(ctx context.Context, rawArgs json.RawMessage) (any,
 	if *args.ToClearance < 0 {
 		return nil, badParams("toClearance must be >= 0")
 	}
-	return s.Client.Handoff(ctx, client.HandoffRequest{
+	resp, err := s.Client.Handoff(ctx, client.HandoffRequest{
 		RepoDir:     strings.TrimSpace(args.RepoDir),
 		GoalID:      strings.TrimSpace(args.GoalID),
 		FromAgent:   strings.TrimSpace(args.FromAgent),
@@ -841,6 +883,14 @@ func (s *Server) toolHandoff(ctx context.Context, rawArgs json.RawMessage) (any,
 		ImageName:   strings.TrimSpace(args.ImageName),
 		Command:     strings.TrimSpace(args.Command),
 	})
+	if resp != nil && err != nil {
+		raw, marshalErr := json.Marshal(resp)
+		if marshalErr != nil {
+			return nil, err
+		}
+		return string(raw), err
+	}
+	return resp, err
 }
 
 type composeArgs struct {

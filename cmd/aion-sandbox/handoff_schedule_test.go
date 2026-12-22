@@ -431,3 +431,172 @@ func TestCLIScheduleListAddRun(t *testing.T) {
 		t.Fatalf("expected exit 2 for unknown schedule subcommand, got %d", code)
 	}
 }
+
+func TestCLIScheduleRunFailedStatuses(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/schedules/run" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req client.RunScheduleRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// boled returns HTTP 200 with a non-verified last_status when the job fails.
+		status := req.JobID
+		if req.JobID == "padded" {
+			status = " verified "
+		}
+		_ = json.NewEncoder(w).Encode(client.CronJob{
+			ID:          req.JobID,
+			Name:        "Nightly",
+			RunCount:    9,
+			LastStatus:  status,
+			LastSummary: "summary-" + req.JobID,
+		})
+	}))
+	defer srv.Close()
+
+	getenv := func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return srv.URL
+		}
+		return ""
+	}
+
+	// Verified returns exit 0 in both text and JSON modes.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"schedule", "run", "--repo", "/repo", "--id", "verified"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("schedule run verified text exit=%d stderr=%s", code, errBuf.String())
+	}
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"schedule", "run", "--repo", "/repo", "--id", "verified", "--json"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("schedule run verified --json exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	// Whitespace-padded "verified" must fail closed (strict equality, no trimming).
+	for _, args := range [][]string{
+		{"schedule", "run", "--repo", "/repo", "--id", "padded"},
+		{"schedule", "run", "--repo", "/repo", "--id", "padded", "--json"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		code = runCLI(context.Background(), args, getenv, &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("schedule run %v expected exit 1 for padded status, got %d (stdout=%s stderr=%s)", args, code, out.String(), errBuf.String())
+		}
+	}
+
+	for _, status := range []string{"bind_failed", "step_failed", "pruned_scar"} {
+		// Text mode: prints the job summary AND exits 1 with a concise stderr failure line.
+		out.Reset()
+		errBuf.Reset()
+		code = runCLI(context.Background(), []string{"schedule", "run", "--repo", "/repo", "--id", status}, getenv, &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("schedule run %s text expected exit 1, got %d (stderr=%s)", status, code, errBuf.String())
+		}
+		for _, want := range []string{"id:", status, "run_count:", "9", "status:", status, "summary:", "summary-" + status} {
+			if !strings.Contains(out.String(), want) {
+				t.Fatalf("schedule run %s text output missing %q:\n%s", status, want, out.String())
+			}
+		}
+		if !strings.Contains(errBuf.String(), "failed") || !strings.Contains(errBuf.String(), status) {
+			t.Fatalf("schedule run %s text stderr missing failure line: %q", status, errBuf.String())
+		}
+
+		// JSON mode: still prints the full job JSON AND exits 1.
+		out.Reset()
+		errBuf.Reset()
+		code = runCLI(context.Background(), []string{"schedule", "run", "--repo", "/repo", "--id", status, "--json"}, getenv, &out, &errBuf)
+		if code != 1 {
+			t.Fatalf("schedule run %s --json expected exit 1, got %d (stderr=%s)", status, code, errBuf.String())
+		}
+		var job client.CronJob
+		if err := json.Unmarshal(out.Bytes(), &job); err != nil {
+			t.Fatalf("decode schedule run %s json: %v\n%s", status, err, out.String())
+		}
+		if job.ID != status || job.LastStatus != status || job.LastSummary != "summary-"+status {
+			t.Fatalf("unexpected schedule run %s json: %+v", status, job)
+		}
+	}
+}
+
+func TestCLIHandoffStepFailedPreservesReceipt(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v2/handoff" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "step_failed",
+			"driver": "microvm",
+			"handoff": map[string]any{
+				"goal_id":         "goal-1",
+				"from_agent":      "agent-a",
+				"to_agent":        "agent-b",
+				"generation":      3,
+				"new_branch_id":   "box-h2",
+				"memory_dir":      "/memory/task-1",
+				"taint_watermark": 1,
+				"steps_remaining": 12,
+				"log_cursor_seq":  7,
+			},
+			"output": "follow-up output",
+			"error":  "follow-up command failed: exit status 1",
+		})
+	}))
+	defer srv.Close()
+
+	getenv := func(k string) string {
+		if k == "BOLE_REMOTE" {
+			return srv.URL
+		}
+		return ""
+	}
+
+	// Text mode: receipt on stdout, warning on stderr, exit 1.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"handoff", "--repo", "/repo", "--goal", "goal-1", "--to", "agent-b", "--clearance", "2", "--", "sh", "-c", "false",
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("handoff step_failed text expected exit 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"status:", "step_failed", "goal_id:", "goal-1", "new_branch_id:", "box-h2",
+		"generation:", "3", "steps_remaining:", "12", "memory_dir:", "/memory/task-1",
+		"output:", "follow-up output",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("handoff step_failed text stdout missing %q:\n%s", want, out.String())
+		}
+	}
+	for _, want := range []string{"warning:", "follow-up step failed", "do not retry handoff"} {
+		if !strings.Contains(errBuf.String(), want) {
+			t.Fatalf("handoff step_failed text stderr missing %q: %s", want, errBuf.String())
+		}
+	}
+
+	// JSON mode: full receipt JSON on stdout, exit 1.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"handoff", "--repo", "/repo", "--goal", "goal-1", "--to", "agent-b", "--clearance", "2", "--json", "--", "sh", "-c", "false",
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("handoff step_failed --json expected exit 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+	var resp client.HandoffResponse
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil {
+		t.Fatalf("decode handoff step_failed json: %v\n%s", err, out.String())
+	}
+	if resp.Status != "step_failed" || resp.Handoff.NewBranchID != "box-h2" ||
+		resp.Handoff.Generation != 3 || resp.Output != "follow-up output" {
+		t.Fatalf("unexpected handoff step_failed json: %+v", resp)
+	}
+}

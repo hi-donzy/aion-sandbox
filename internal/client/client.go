@@ -15,7 +15,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -413,6 +412,14 @@ func (c *Client) Handoff(ctx context.Context, req HandoffRequest) (*HandoffRespo
 	}
 	var out HandoffResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/v2/handoff", req, &out); err != nil {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity && strings.TrimSpace(apiErr.RawBody) != "" {
+			var partial HandoffResponse
+			if json.Unmarshal([]byte(apiErr.RawBody), &partial) == nil &&
+				(partial.Handoff.NewBranchID != "" || partial.Status == "step_failed") {
+				return &partial, err
+			}
+		}
 		return nil, err
 	}
 	return &out, nil
@@ -493,6 +500,10 @@ func IsForbidden(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusForbidden
 }
 
+func normalizeDiffPath(p string) string {
+	return strings.ReplaceAll(p, `\`, "/")
+}
+
 // VerifyDiffDigest recomputes the canonical diff digest byte-for-byte matching
 // boled and fails closed on any mismatch.
 func VerifyDiffDigest(resp *DiffResponse) error {
@@ -505,13 +516,24 @@ func VerifyDiffDigest(resp *DiffResponse) error {
 	}
 	files := make([]FileDiffView, len(resp.Files))
 	copy(files, resp.Files)
+	seenPaths := make(map[string]struct{}, len(files))
+	for _, f := range files {
+		if strings.TrimSpace(f.Path) == "" {
+			return errors.New("client: diff response contains an empty file path")
+		}
+		norm := normalizeDiffPath(f.Path)
+		if _, dup := seenPaths[norm]; dup {
+			return fmt.Errorf("client: diff response contains duplicate file path %q", f.Path)
+		}
+		seenPaths[norm] = struct{}{}
+	}
 	sort.SliceStable(files, func(i, j int) bool {
 		return files[i].Path < files[j].Path
 	})
 	h := sha256.New()
 	fmt.Fprintf(h, "base=%s\n", resp.Base)
 	for _, f := range files {
-		fmt.Fprintf(h, "%s:%s:%s\n", f.Op, filepath.ToSlash(f.Path), f.SHA256)
+		fmt.Fprintf(h, "%s:%s:%s\n", f.Op, normalizeDiffPath(f.Path), f.SHA256)
 	}
 	actual := hex.EncodeToString(h.Sum(nil))
 	if actual != expected {

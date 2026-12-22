@@ -10,6 +10,7 @@ const state = {
   repoDir: window.localStorage.getItem("aion_sandbox_repo_dir") || "",
   pendingReqSeq: 0,
   branchesReqSeq: 0,
+  schedulesReqSeq: 0,
   raceInFlight: false,
   branchesPollTimer: null,
   enrolledRings: [],
@@ -746,7 +747,7 @@ async function refreshAll() {
   await Promise.all([loadStatus(), loadBranches(), loadPending(), loadLog(), loadSchedules()]);
 }
 
-function renderSchedules(jobs) {
+function renderSchedules(jobs, repoDir) {
   if (!els.schedulesList) {
     return;
   }
@@ -780,7 +781,7 @@ function renderSchedules(jobs) {
     btn.type = "button";
     btn.textContent = "Run Now";
     btn.disabled = !job.id;
-    btn.addEventListener("click", () => handleRunSchedule(job.id, btn));
+    btn.addEventListener("click", () => runScheduleNow(job.id, repoDir, btn));
 
     head.append(info, btn);
     row.appendChild(head);
@@ -792,12 +793,21 @@ async function loadSchedules() {
   if (!els.schedulesList) {
     return;
   }
+  const seq = ++state.schedulesReqSeq;
+  const repoDir = state.repoDir;
+  const query = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
   try {
-    const jobs = await apiFetch(`/api/schedules${repoQuery()}`);
+    const jobs = await apiFetch(`/api/schedules${query}`);
+    if (seq !== state.schedulesReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
     els.schedulesNotice.className = "muted hidden";
     els.schedulesNotice.textContent = "";
-    renderSchedules(Array.isArray(jobs) ? jobs : []);
+    renderSchedules(Array.isArray(jobs) ? jobs : [], repoDir);
   } catch (err) {
+    if (seq !== state.schedulesReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
     if (err.status === 403) {
       els.schedulesStatus.textContent = "Admin only";
       els.schedulesStatus.className = "pill";
@@ -816,7 +826,7 @@ async function loadSchedules() {
   }
 }
 
-async function handleRunSchedule(jobID, btn) {
+async function runScheduleNow(jobID, repoDir, btn) {
   if (!jobID) {
     return;
   }
@@ -825,12 +835,23 @@ async function handleRunSchedule(jobID, btn) {
     const res = await apiFetch("/api/schedules/run", {
       method: "POST",
       body: JSON.stringify({
-        repo_dir: state.repoDir,
+        repo_dir: repoDir,
         job_id: jobID,
       }),
     });
-    showBanner(`Schedule ${res.id || jobID} ran: ${res.last_status || "ok"}`, "ok");
-    await refreshAll();
+    if (res.last_status === "verified") {
+      showBanner(`Schedule ${res.id || jobID} ran: verified`, "ok");
+    } else {
+      const status = res.last_status || "unknown";
+      const summary = res.last_summary || "";
+      showBanner(
+        `Schedule ${res.id || jobID} failed: ${status}${summary ? ` — ${summary}` : ""}`,
+        "err"
+      );
+    }
+    if (repoDir === state.repoDir) {
+      await loadSchedules();
+    }
   } catch (err) {
     if (err.status === 403) {
       els.schedulesNotice.className = "muted";
@@ -1201,6 +1222,7 @@ els.repoForm.addEventListener("submit", (e) => {
   e.preventDefault();
   stopBranchesPolling();
   state.branchesReqSeq++;
+  state.schedulesReqSeq++;
   state.repoDir = els.repoInput.value.trim();
   window.localStorage.setItem("aion_sandbox_repo_dir", state.repoDir);
   clearBanner();

@@ -127,6 +127,27 @@ func newFakeBoled(t *testing.T) (*httptest.Server, *fakeBoled) {
 			fb.mu.Lock()
 			fb.lastHandoff = req
 			fb.mu.Unlock()
+			if req.GoalID == "goal-step-failed" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "step_failed",
+					"driver": "microvm",
+					"handoff": map[string]any{
+						"goal_id":         req.GoalID,
+						"from_agent":      req.FromAgent,
+						"to_agent":        req.ToAgent,
+						"generation":      1,
+						"new_branch_id":   "box-handoff-partial",
+						"memory_dir":      "/memory",
+						"taint_watermark": 1,
+						"steps_remaining": 10,
+						"log_cursor_seq":  5,
+					},
+					"output": "step failed output",
+					"error":  "follow-up command failed",
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(client.HandoffResponse{
 				Status:   "verified",
 				BranchID: "box-handoff",
@@ -415,6 +436,82 @@ func TestProtocolErrors(t *testing.T) {
 	isErr, text := decodeToolContent(t, resp)
 	if !isErr || !strings.Contains(text, "404") {
 		t.Fatalf("expected isError 404 result, got isError=%v text=%q", isErr, text)
+	}
+}
+
+func TestInvalidRequestEnvelopeNeverInvokesTools(t *testing.T) {
+	var hits int
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "AionOS", Kernel: "Bole"})
+	}))
+	defer backend.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: backend.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Client: cli, Version: "0.1.1"}
+
+	cases := []struct {
+		line   string
+		wantID string
+	}{
+		{`{"jsonrpc":"1.0","id":1,"method":"ping"}`, "1"},
+		{`{"jsonrpc":"1.0","id":"abc","method":"ping"}`, `"abc"`},
+		{`{"id":1,"method":"ping"}`, "1"},
+		{`{"jsonrpc":"1.0","id":1,"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "1"},
+		{`{"jsonrpc":"1.0","method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "null"},
+		{`{"id":1,"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "1"},
+		{`{"jsonrpc":"2.0","id":1,"method":""}`, "1"},
+		{`{"jsonrpc":"2.0","id":1,"method":"   "}`, "1"},
+		{`{"jsonrpc":"2.0","id":{},"method":"ping"}`, "null"},
+		{`{"jsonrpc":"2.0","id":[],"method":"ping"}`, "null"},
+		{`{"jsonrpc":"2.0","id":true,"method":"ping"}`, "null"},
+		{`{"jsonrpc":"2.0","id":false,"method":"ping"}`, "null"},
+		{`{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "null"},
+		{`{"jsonrpc":"2.0","id":true,"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "null"},
+		{`{"jsonrpc":"2.0","id":[],"method":"tools/call","params":{"name":"bole_status","arguments":{}}}`, "null"},
+		{`{"jsonrpc":"1.0","method":"ping"}`, "null"},
+	}
+	for _, tc := range cases {
+		resps := runSession(t, srv, tc.line)
+		if len(resps) != 1 {
+			t.Fatalf("case %s: expected 1 response, got %d: %+v", tc.line, len(resps), resps)
+		}
+		r := resps[0]
+		if r.Error == nil || r.Error.Code != -32600 {
+			t.Fatalf("case %s: expected -32600 Invalid Request, got %+v", tc.line, r)
+		}
+		if string(r.ID) != tc.wantID {
+			t.Fatalf("case %s: expected id %s, got %s", tc.line, tc.wantID, r.ID)
+		}
+	}
+	if hits != 0 {
+		t.Fatalf("invalid JSON-RPC envelopes invoked backend %d times", hits)
+	}
+}
+
+func TestHandoffStepFailedPreservesReceipt(t *testing.T) {
+	boled, _ := newFakeBoled(t)
+	cli, err := client.New(client.Config{RemoteURL: boled.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &Server{Client: cli, Version: "0.1.1"}
+
+	resp := callTool(t, srv, "bole_handoff", map[string]any{
+		"repoDir": "/repo", "goalID": "goal-step-failed", "toAgent": "agent-b", "toClearance": 1,
+		"command": "false",
+	})
+	isErr, text := decodeToolContent(t, resp)
+	if !isErr {
+		t.Fatalf("expected isError true for step_failed handoff, got text=%s", text)
+	}
+	for _, want := range []string{`"status":"step_failed"`, `"new_branch_id":"box-handoff-partial"`, "follow-up command failed"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("step_failed tool text missing %q: %s", want, text)
+		}
 	}
 }
 

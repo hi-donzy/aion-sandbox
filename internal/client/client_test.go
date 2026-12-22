@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -766,6 +767,35 @@ func TestClientHandoffInspectAndHandoff(t *testing.T) {
 				return
 			}
 			lastHandoff = req
+			if req.GoalID == "goal-step-failed" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "step_failed",
+					"driver": "microvm",
+					"handoff": map[string]any{
+						"goal_id":         req.GoalID,
+						"from_agent":      req.FromAgent,
+						"to_agent":        req.ToAgent,
+						"generation":      3,
+						"new_branch_id":   "box-handoff-partial",
+						"memory_dir":      "/memory/task-1",
+						"taint_watermark": 1,
+						"steps_remaining": 12,
+						"log_cursor_seq":  42,
+					},
+					"output": "step failed output",
+					"error":  "follow-up command failed",
+				})
+				return
+			}
+			if req.GoalID == "goal-step-failed-no-receipt" {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"status": "step_failed",
+					"error":  "follow-up command failed",
+				})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(client.HandoffResponse{
 				Status:   "verified",
 				BranchID: "box-handoff-1",
@@ -862,6 +892,38 @@ func TestClientHandoffInspectAndHandoff(t *testing.T) {
 	}
 	if resp.Status != "verified" || resp.Handoff.Generation != 2 || resp.Handoff.LogCursorSeq != 42 || resp.Proof == nil {
 		t.Fatalf("unexpected HandoffResponse: %+v", resp)
+	}
+
+	// 422 step_failed preserves the completed handoff receipt alongside the error.
+	partial, err := cli.Handoff(ctx, client.HandoffRequest{
+		RepoDir: "/repo", GoalID: "goal-step-failed", ToAgent: "agent-b", ToClearance: 1, Command: "false",
+	})
+	if err == nil {
+		t.Fatal("expected error for 422 step_failed handoff")
+	}
+	var apiErr422 *client.APIError
+	if !errors.As(err, &apiErr422) || apiErr422.StatusCode != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 APIError, got %v", err)
+	}
+	if partial == nil {
+		t.Fatal("expected partial HandoffResponse for 422 step_failed")
+	}
+	if partial.Status != "step_failed" || partial.Driver != "microvm" ||
+		partial.Handoff.NewBranchID != "box-handoff-partial" || partial.Handoff.Generation != 3 ||
+		partial.Output != "step failed output" || partial.Error != "follow-up command failed" {
+		t.Fatalf("unexpected partial HandoffResponse: %+v", partial)
+	}
+
+	// 422 step_failed with no new_branch_id still returns the decoded response per contract,
+	// while callers must check NewBranchID before treating it as a completed receipt.
+	noReceipt, err := cli.Handoff(ctx, client.HandoffRequest{
+		RepoDir: "/repo", GoalID: "goal-step-failed-no-receipt", ToAgent: "agent-b", ToClearance: 1,
+	})
+	if err == nil {
+		t.Fatal("expected error for 422 without receipt")
+	}
+	if noReceipt == nil || noReceipt.Status != "step_failed" || noReceipt.Handoff.NewBranchID != "" {
+		t.Fatalf("unexpected 422 step_failed response without receipt: %+v", noReceipt)
 	}
 }
 
@@ -1058,32 +1120,19 @@ func TestClientSchedulesAndGateStage(t *testing.T) {
 	}
 }
 
-func computeDiffDigest(base string, files []client.FileDiffView) string {
-	h := sha256.New()
-	fmt.Fprintf(h, "base=%s\n", base)
-	for _, f := range files {
-		fmt.Fprintf(h, "%s:%s:%s\n", f.Op, filepath.ToSlash(f.Path), f.SHA256)
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
 func TestVerifyDiffDigest(t *testing.T) {
 	files := []client.FileDiffView{
 		{Path: "z/last.go", Op: "add", SHA256: "sha-z"},
 		{Path: "a/first.go", Op: "modify", SHA256: "sha-a"},
 		{Path: `dir\win.txt`, Op: "delete", SHA256: "sha-w"},
 	}
-	// Canonical digest hashes files sorted ascending by path with slash-normalized paths.
-	canonical := []client.FileDiffView{
-		{Path: "a/first.go", Op: "modify", SHA256: "sha-a"},
-		{Path: `dir\win.txt`, Op: "delete", SHA256: "sha-w"},
-		{Path: "z/last.go", Op: "add", SHA256: "sha-z"},
-	}
-	digest := computeDiffDigest("base-abc", canonical)
+	// Canonical digest hashes files sorted ascending by path with slash-normalized paths:
+	// "base=base-abc\nmodify:a/first.go:sha-a\ndelete:dir/win.txt:sha-w\nadd:z/last.go:sha-z\n"
+	const expectedHex = "8445f22454460d8129c101129f3018cb7192dad00360e1417b700db46e4f0cd8"
 
 	resp := &client.DiffResponse{
 		Base:       "base-abc",
-		DiffDigest: "  " + strings.ToUpper(digest) + " \n",
+		DiffDigest: "  " + strings.ToUpper(expectedHex) + " \n",
 		Files:      files,
 	}
 	if err := client.VerifyDiffDigest(resp); err != nil {
@@ -1127,6 +1176,61 @@ func TestVerifyDiffDigest(t *testing.T) {
 	}
 	if err := client.VerifyDiffDigest(&client.DiffResponse{Base: "base-abc", DiffDigest: "   "}); err == nil {
 		t.Fatal("expected error for whitespace diff_digest")
+	}
+
+	// Canonical digest over arbitrary entries, matching the wire algorithm, so the
+	// invalid-path cases below would pass a digest check alone.
+	canonicalDigest := func(base string, entries []client.FileDiffView) string {
+		sorted := append([]client.FileDiffView(nil), entries...)
+		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+		h := sha256.New()
+		fmt.Fprintf(h, "base=%s\n", base)
+		for _, f := range sorted {
+			fmt.Fprintf(h, "%s:%s:%s\n", f.Op, strings.ReplaceAll(f.Path, `\`, "/"), f.SHA256)
+		}
+		return hex.EncodeToString(h.Sum(nil))
+	}
+
+	// Empty and whitespace-only file paths fail closed.
+	for _, badPath := range []string{"", "   "} {
+		badFiles := []client.FileDiffView{{Path: badPath, Op: "modify", SHA256: "sha-a"}}
+		bad := &client.DiffResponse{
+			Base:       "base-abc",
+			DiffDigest: canonicalDigest("base-abc", badFiles),
+			Files:      badFiles,
+		}
+		err := client.VerifyDiffDigest(bad)
+		if err == nil {
+			t.Fatalf("expected error for empty file path %q", badPath)
+		}
+		if !strings.Contains(err.Error(), "empty file path") || strings.Contains(err.Error(), "diff_digest mismatch") {
+			t.Fatalf("expected empty file path error for %q, got: %v", badPath, err)
+		}
+	}
+
+	// Duplicate file paths fail closed (including slash-normalized collisions).
+	for _, dupFiles := range [][]client.FileDiffView{
+		{
+			{Path: "a/first.go", Op: "modify", SHA256: "sha-a"},
+			{Path: "a/first.go", Op: "add", SHA256: "sha-b"},
+		},
+		{
+			{Path: "dir/win.txt", Op: "delete", SHA256: "sha-w"},
+			{Path: `dir\win.txt`, Op: "delete", SHA256: "sha-w"},
+		},
+	} {
+		dup := &client.DiffResponse{
+			Base:       "base-abc",
+			DiffDigest: canonicalDigest("base-abc", dupFiles),
+			Files:      dupFiles,
+		}
+		err := client.VerifyDiffDigest(dup)
+		if err == nil {
+			t.Fatalf("expected error for duplicate file paths: %+v", dupFiles)
+		}
+		if !strings.Contains(err.Error(), "duplicate file path") || strings.Contains(err.Error(), "diff_digest mismatch") {
+			t.Fatalf("expected duplicate file path error for %+v, got: %v", dupFiles, err)
+		}
 	}
 }
 
