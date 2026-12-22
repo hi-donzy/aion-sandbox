@@ -1234,6 +1234,91 @@ func TestVerifyDiffDigest(t *testing.T) {
 	}
 }
 
+func TestClientOutbox(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/gate/outbox" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("repoDir") == "/forbidden" {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for outbox"})
+			return
+		}
+		switch q.Get("box_id") {
+		case "box-1":
+			if got := q.Get("repoDir"); got != "/repo with spaces" {
+				t.Errorf("unexpected repoDir query param: %q", got)
+			}
+			if got := q.Get("status"); got != "pending" {
+				t.Errorf("unexpected status query param: %q", got)
+			}
+			_, _ = w.Write([]byte(`{"repo_dir":"/repo with spaces","items":[{"id":"item-1","seq":3,"box_id":"box-1","connector":"email","operation":"send","target":"alice@example.com","slot_key":"slot-1","idempotency_key":"idem-1","payload_sha256":"payload-sha","metadata":{"source":"test"},"status":"pending","receipt":"rcpt-1","created_at":"2026-01-02T03:04:05Z","tx_id":"tx-1","preview":"email send to alice@example.com"}],"proxy_staged":[{"action_id":"act-1","box_id":"box-1","method":"POST","url":"https://api.example.com/v1/send","host":"api.example.com","status":"staged","created_at":"2026-01-02T03:04:05Z"}],"counts":{"draft":1,"pending":2,"attempted":3,"unknown":4,"acked":5,"cancelled":6}}`))
+		case "":
+			if q.Has("repoDir") || q.Has("box_id") || q.Has("status") {
+				t.Errorf("expected all optional query params omitted, got %q", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"repo_dir":"","items":[],"proxy_staged":[],"counts":{"draft":0,"pending":0,"attempted":0,"unknown":0,"acked":0,"cancelled":0}}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected box_id"})
+		}
+	}))
+	defer srv.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+
+	// Success with query encoding.
+	resp, err := cli.Outbox(ctx, "/repo with spaces", "box-1", "pending")
+	if err != nil {
+		t.Fatalf("Outbox: %v", err)
+	}
+	if resp.RepoDir != "/repo with spaces" || len(resp.Items) != 1 || len(resp.ProxyStaged) != 1 {
+		t.Fatalf("unexpected OutboxResponse: %+v", resp)
+	}
+	item := resp.Items[0]
+	if item.ID != "item-1" || item.Seq != 3 || item.BoxID != "box-1" || item.Connector != "email" ||
+		item.Operation != "send" || item.Target != "alice@example.com" || item.SlotKey != "slot-1" ||
+		item.IdempotencyKey != "idem-1" || item.PayloadSHA256 != "payload-sha" ||
+		item.Metadata["source"] != "test" || item.Status != "pending" || item.Receipt != "rcpt-1" ||
+		item.TxID != "tx-1" || item.Preview != "email send to alice@example.com" {
+		t.Fatalf("unexpected OutboxItem: %+v", item)
+	}
+	staged := resp.ProxyStaged[0]
+	if staged.ActionID != "act-1" || staged.BoxID != "box-1" || staged.Method != "POST" ||
+		staged.URL != "https://api.example.com/v1/send" || staged.Host != "api.example.com" || staged.Status != "staged" {
+		t.Fatalf("unexpected ProxyStagedItem: %+v", staged)
+	}
+	if resp.Counts != (client.OutboxCounts{Draft: 1, Pending: 2, Attempted: 3, Unknown: 4, Acked: 5, Cancelled: 6}) {
+		t.Fatalf("unexpected OutboxCounts: %+v", resp.Counts)
+	}
+
+	// Empty filters omit all query params.
+	if _, err := cli.Outbox(ctx, "", "", ""); err != nil {
+		t.Fatalf("Outbox without filters: %v", err)
+	}
+
+	// 403 surfaces as *APIError and IsForbidden.
+	_, err = cli.Outbox(ctx, "/forbidden", "", "")
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != http.StatusForbidden || !strings.Contains(apiErr.Message, "AdminToken required") {
+		t.Fatalf("expected 403 AdminToken APIError, got %v", err)
+	}
+	if !client.IsForbidden(err) {
+		t.Fatal("expected IsForbidden to be true for 403 outbox error")
+	}
+	if hits != 3 {
+		t.Fatalf("expected 3 outbox server hits, got %d", hits)
+	}
+}
+
 func TestHandoffScheduleGateWireContractJSON(t *testing.T) {
 	req := client.HandoffRequest{
 		RepoDir:     "/repo",

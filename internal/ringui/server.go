@@ -88,6 +88,7 @@ func NewServer(cli *client.Client, listenAddr string) (*Server, error) {
 	mux.HandleFunc("/api/schedules", s.handleSchedules)
 	mux.HandleFunc("/api/schedules/run", s.handleScheduleRun)
 	mux.HandleFunc("/api/handoff", s.handleHandoff)
+	mux.HandleFunc("/api/outbox", s.handleOutbox)
 	mux.Handle("/", http.FileServer(http.FS(subStatic)))
 
 	s.handler = s.securityMiddleware(mux)
@@ -492,6 +493,20 @@ func (s *Server) handleHandoff(w http.ResponseWriter, r *http.Request) {
 		clearance = n
 	}
 	res, err := s.client.HandoffInspect(r.Context(), repoDir, taskID, clearance)
+	if err != nil {
+		writeProxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleOutbox(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSONError(w, http.StatusMethodNotAllowed, "use GET")
+		return
+	}
+	q := r.URL.Query()
+	res, err := s.client.Outbox(r.Context(), q.Get("repoDir"), q.Get("box_id"), q.Get("status"))
 	if err != nil {
 		writeProxyError(w, err)
 		return

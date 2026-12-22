@@ -495,6 +495,54 @@ type GateDraft struct {
 	CreatedAt      time.Time         `json:"created_at"`
 }
 
+// OutboxItem mirrors one Gate outbox item returned by GET /v2/gate/outbox.
+type OutboxItem struct {
+	ID             string            `json:"id"`
+	Seq            uint64            `json:"seq"`
+	BoxID          string            `json:"box_id"`
+	Connector      string            `json:"connector"`
+	Operation      string            `json:"operation"`
+	Target         string            `json:"target"`
+	SlotKey        string            `json:"slot_key,omitempty"`
+	IdempotencyKey string            `json:"idempotency_key,omitempty"`
+	PayloadSHA256  string            `json:"payload_sha256"`
+	Metadata       map[string]string `json:"metadata,omitempty"`
+	Status         string            `json:"status"`
+	Receipt        string            `json:"receipt,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+	TxID           string            `json:"tx_id,omitempty"`
+	Preview        string            `json:"preview,omitempty"`
+}
+
+// ProxyStagedItem mirrors one proxy-staged request returned by GET /v2/gate/outbox.
+type ProxyStagedItem struct {
+	ActionID  string    `json:"action_id"`
+	BoxID     string    `json:"box_id"`
+	Method    string    `json:"method"`
+	URL       string    `json:"url"`
+	Host      string    `json:"host"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// OutboxCounts summarizes outbox items by lifecycle status.
+type OutboxCounts struct {
+	Draft     int `json:"draft"`
+	Pending   int `json:"pending"`
+	Attempted int `json:"attempted"`
+	Unknown   int `json:"unknown"`
+	Acked     int `json:"acked"`
+	Cancelled int `json:"cancelled"`
+}
+
+// OutboxResponse mirrors GET /v2/gate/outbox from boled.
+type OutboxResponse struct {
+	RepoDir     string            `json:"repo_dir"`
+	Items       []OutboxItem      `json:"items"`
+	ProxyStaged []ProxyStagedItem `json:"proxy_staged,omitempty"`
+	Counts      OutboxCounts      `json:"counts"`
+}
+
 // APIError represents an HTTP error response from boled.
 type APIError struct {
 	StatusCode int

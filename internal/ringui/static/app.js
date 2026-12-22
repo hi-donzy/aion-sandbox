@@ -11,6 +11,12 @@ const state = {
   pendingReqSeq: 0,
   branchesReqSeq: 0,
   schedulesReqSeq: 0,
+  outboxReqSeq: 0,
+  outbox: null,
+  outboxRepoDir: "",
+  outboxForbidden: false,
+  pendingData: null,
+  pendingRepoDir: "",
   raceInFlight: false,
   branchesPollTimer: null,
   enrolledRings: [],
@@ -32,6 +38,10 @@ const els = {
   webAuthnStatus: document.getElementById("webauthn-status"),
   repoForm: document.getElementById("repo-form"),
   repoInput: document.getElementById("repo-input"),
+  outboxStatus: document.getElementById("outbox-status"),
+  outboxCounts: document.getElementById("outbox-counts"),
+  outboxNotice: document.getElementById("outbox-notice"),
+  outboxItems: document.getElementById("outbox-items"),
   gatePill: document.getElementById("gate-pill"),
   branchesPollingPill: document.getElementById("branches-polling-pill"),
   branchesStrip: document.getElementById("branches-strip"),
@@ -340,6 +350,218 @@ async function loadCandidateDiff(cand, refs, repoDir) {
   }
 }
 
+const OUTBOX_TERMINAL_STATUSES = new Set(["acked", "cancelled"]);
+
+function outboxStatusKind(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "acked") {
+    return "ok";
+  }
+  if (s === "attempted" || s === "unknown") {
+    return "warn";
+  }
+  if (s === "cancelled") {
+    return "err";
+  }
+  return "";
+}
+
+function matchingOutboxItems(repoDir) {
+  if (!state.outbox || state.outboxRepoDir !== repoDir || repoDir !== state.repoDir) {
+    return [];
+  }
+  return Array.isArray(state.outbox.items) ? state.outbox.items : [];
+}
+
+function previewText(preview) {
+  if (typeof preview === "string") {
+    return preview;
+  }
+  if (preview === null || preview === undefined) {
+    return "";
+  }
+  try {
+    return JSON.stringify(preview);
+  } catch {
+    return String(preview);
+  }
+}
+
+function makeOutboxField(label, value, title) {
+  const row = document.createElement("div");
+  row.className = "outbox-preview-row";
+  const labelEl = document.createElement("span");
+  labelEl.className = "outbox-preview-label";
+  labelEl.textContent = label;
+  const valueEl = document.createElement("span");
+  valueEl.className = "outbox-preview-value mono";
+  valueEl.textContent = value;
+  if (title) {
+    valueEl.title = title;
+  }
+  row.append(labelEl, valueEl);
+  return row;
+}
+
+function renderOutboxPreviewCard(item) {
+  const card = document.createElement("div");
+  card.className = "outbox-preview-card";
+
+  const head = document.createElement("div");
+  head.className = "outbox-preview-head";
+
+  const action = document.createElement("span");
+  action.className = "mono";
+  action.textContent = `${item.connector || "--"} · ${item.operation || "--"} -> ${item.target || "--"}`;
+  head.append(action, makeBadge(item.status || "unknown", outboxStatusKind(item.status)));
+  card.appendChild(head);
+
+  if (isNonEmptyString(item.slot_key)) {
+    card.appendChild(makeOutboxField("slot_key", item.slot_key));
+  }
+  const preview = previewText(item.preview);
+  if (preview) {
+    const previewEl = document.createElement("div");
+    previewEl.className = "outbox-preview-body mono";
+    previewEl.textContent = preview;
+    card.appendChild(previewEl);
+  }
+  if (isNonEmptyString(item.payload_sha256)) {
+    card.appendChild(
+      makeOutboxField("payload_sha256", shortHex(item.payload_sha256, 12), item.payload_sha256)
+    );
+  }
+  return card;
+}
+
+function renderOutboxListRow(item) {
+  const row = document.createElement("div");
+  row.className = "outbox-row";
+
+  const main = document.createElement("div");
+  main.className = "outbox-row-main";
+
+  const title = document.createElement("div");
+  title.className = "mono";
+  title.textContent = `${item.box_id || "--"} · ${item.connector || "--"} · ${item.operation || "--"} -> ${item.target || "--"}`;
+
+  const meta = document.createElement("div");
+  meta.className = "muted mono outbox-row-meta";
+  const parts = [];
+  if (isNonEmptyString(item.slot_key)) {
+    parts.push(`slot=${item.slot_key}`);
+  }
+  if (isNonEmptyString(item.payload_sha256)) {
+    parts.push(`sha=${shortHex(item.payload_sha256, 12)}`);
+  }
+  const preview = previewText(item.preview);
+  if (preview) {
+    parts.push(preview);
+  }
+  meta.textContent = parts.join(" · ");
+  if (isNonEmptyString(item.payload_sha256)) {
+    meta.title = item.payload_sha256;
+  }
+
+  main.append(title, meta);
+  row.append(main, makeBadge(item.status || "unknown", outboxStatusKind(item.status)));
+  return row;
+}
+
+function renderProxyStagedRow(staged) {
+  const row = document.createElement("div");
+  row.className = "outbox-row";
+
+  const main = document.createElement("div");
+  main.className = "outbox-row-main";
+
+  const title = document.createElement("div");
+  title.className = "mono";
+  title.textContent = `PROXY STAGED · ${staged.method || "--"} ${staged.url || "--"}`;
+
+  const meta = document.createElement("div");
+  meta.className = "muted mono outbox-row-meta";
+  meta.textContent = `box=${staged.box_id || "--"} · host=${staged.host || "--"} · action=${staged.action_id || "--"}`;
+
+  main.append(title, meta);
+  row.append(main, makeBadge(staged.status || "staged", "warn"));
+  return row;
+}
+
+function renderOutbox(data) {
+  if (!els.outboxItems) {
+    return;
+  }
+  const items = Array.isArray(data?.items) ? data.items : [];
+  const staged = Array.isArray(data?.proxy_staged) ? data.proxy_staged : [];
+  const counts = data?.counts || {};
+
+  els.outboxStatus.textContent = `${items.length} items`;
+  els.outboxStatus.className = "pill";
+  els.outboxNotice.className = "muted hidden";
+  els.outboxNotice.textContent = "";
+
+  els.outboxCounts.replaceChildren();
+  for (const key of ["draft", "pending", "attempted", "unknown", "acked"]) {
+    const count = Number(counts[key] ?? 0);
+    const kind = key === "acked" ? "ok" : key === "attempted" || key === "unknown" ? "warn" : "";
+    els.outboxCounts.appendChild(makeBadge(`${key}: ${count}`, kind));
+  }
+
+  els.outboxItems.replaceChildren();
+  const active = items.filter(
+    (item) => !OUTBOX_TERMINAL_STATUSES.has(String(item.status || "").toLowerCase())
+  );
+  if (active.length === 0 && staged.length === 0) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = "No staged or pending outbox items.";
+    els.outboxItems.appendChild(p);
+    return;
+  }
+  for (const item of active) {
+    els.outboxItems.appendChild(renderOutboxListRow(item));
+  }
+  for (const stagedItem of staged) {
+    els.outboxItems.appendChild(renderProxyStagedRow(stagedItem));
+  }
+}
+
+function renderOutboxForbidden() {
+  if (!els.outboxItems) {
+    return;
+  }
+  els.outboxStatus.textContent = "Admin only";
+  els.outboxStatus.className = "pill";
+  els.outboxCounts.replaceChildren();
+  els.outboxNotice.className = "muted";
+  els.outboxNotice.textContent = "Admin token required for detailed Outbox metadata";
+  els.outboxItems.replaceChildren();
+}
+
+function renderOutboxError(err) {
+  if (!els.outboxItems) {
+    return;
+  }
+  els.outboxStatus.textContent = "Error";
+  els.outboxStatus.className = "pill";
+  els.outboxCounts.replaceChildren();
+  els.outboxNotice.className = "muted hidden";
+  els.outboxNotice.textContent = "";
+  els.outboxItems.replaceChildren();
+  const p = document.createElement("p");
+  p.className = "muted";
+  p.textContent = `Outbox unavailable: ${err.message}`;
+  els.outboxItems.appendChild(p);
+}
+
+function rerenderPendingWithOutbox(repoDir) {
+  if (!state.pendingData || state.pendingRepoDir !== repoDir || repoDir !== state.repoDir) {
+    return;
+  }
+  renderPending(state.pendingData, repoDir);
+}
+
 function renderPending(data, repoDir) {
   els.pendingRev.textContent = `rev ${data.revision || "--"} · base ${data.base || "--"}`;
   els.pendingList.replaceChildren();
@@ -424,20 +646,45 @@ function renderPending(data, repoDir) {
     }
 
     const drafts = Array.isArray(brief.draft_previews) ? brief.draft_previews : [];
+    const matchedOutbox = matchingOutboxItems(repoDir).filter(
+      (item) =>
+        item.box_id === cand.branch_id &&
+        !OUTBOX_TERMINAL_STATUSES.has(String(item.status || "").toLowerCase())
+    );
     const outboxBox = document.createElement("div");
-    if (drafts.length > 0) {
+    if (drafts.length > 0 || matchedOutbox.length > 0) {
       outboxBox.className = "outbox-box alert";
       const outboxTitle = document.createElement("div");
       outboxTitle.className = "outbox-title";
-      outboxTitle.textContent = `OUTBOX DRAFT PREVIEWS (POINT-A SIDE EFFECTS): ${drafts.length}`;
-      const list = document.createElement("ul");
-      list.className = "outbox-list";
-      for (const d of drafts) {
-        const li = document.createElement("li");
-        li.textContent = d;
-        list.appendChild(li);
+      outboxTitle.textContent = `OUTBOX DRAFT PREVIEWS (POINT-A SIDE EFFECTS): ${drafts.length + matchedOutbox.length}`;
+      outboxBox.appendChild(outboxTitle);
+      if (drafts.length > 0) {
+        const list = document.createElement("ul");
+        list.className = "outbox-list";
+        for (const d of drafts) {
+          const li = document.createElement("li");
+          li.textContent = d;
+          list.appendChild(li);
+        }
+        outboxBox.appendChild(list);
       }
-      outboxBox.append(outboxTitle, list);
+      if (matchedOutbox.length > 0) {
+        const previewList = document.createElement("div");
+        previewList.className = "outbox-preview-list";
+        for (const item of matchedOutbox) {
+          previewList.appendChild(renderOutboxPreviewCard(item));
+        }
+        outboxBox.appendChild(previewList);
+      }
+      if (state.outboxForbidden && state.outboxRepoDir === repoDir) {
+        const note = document.createElement("div");
+        note.className = "muted outbox-note";
+        note.textContent = "Admin token required for detailed Outbox metadata";
+        outboxBox.appendChild(note);
+      }
+    } else if (state.outboxForbidden && state.outboxRepoDir === repoDir) {
+      outboxBox.className = "outbox-box muted mono";
+      outboxBox.textContent = "Admin token required for detailed Outbox metadata";
     } else {
       outboxBox.className = "outbox-box muted mono";
       outboxBox.textContent = "Outbox draft_previews: 0 (no Point-A side effects)";
@@ -566,11 +813,14 @@ async function loadPending() {
     if (seq !== state.pendingReqSeq) {
       return;
     }
+    state.pendingData = data;
+    state.pendingRepoDir = repoDir;
     renderPending(data, repoDir);
   } catch (err) {
     if (seq !== state.pendingReqSeq) {
       return;
     }
+    state.pendingData = null;
     els.pendingList.replaceChildren();
     const p = document.createElement("p");
     p.className = "muted";
@@ -743,8 +993,65 @@ async function handleDiscard(cand, btn, reason, repoDir) {
   }
 }
 
+function resetOutboxForLoading() {
+  state.outbox = null;
+  state.outboxRepoDir = "";
+  state.outboxForbidden = false;
+  if (!els.outboxItems) {
+    return;
+  }
+  els.outboxStatus.textContent = "--";
+  els.outboxStatus.className = "pill";
+  els.outboxCounts.replaceChildren();
+  els.outboxNotice.className = "muted hidden";
+  els.outboxNotice.textContent = "";
+  els.outboxItems.replaceChildren();
+  const p = document.createElement("p");
+  p.className = "muted";
+  p.textContent = "Loading outbox...";
+  els.outboxItems.appendChild(p);
+}
+
+async function loadOutbox() {
+  if (!els.outboxItems) {
+    return;
+  }
+  const seq = ++state.outboxReqSeq;
+  const repoDir = state.repoDir;
+  if (state.outboxRepoDir !== repoDir) {
+    resetOutboxForLoading();
+  }
+  const query = repoDir ? `?repoDir=${encodeURIComponent(repoDir)}` : "";
+  try {
+    const data = await apiFetch(`/api/outbox${query}`);
+    if (seq !== state.outboxReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
+    state.outbox = data;
+    state.outboxRepoDir = repoDir;
+    state.outboxForbidden = false;
+    renderOutbox(data);
+    rerenderPendingWithOutbox(repoDir);
+  } catch (err) {
+    if (seq !== state.outboxReqSeq || repoDir !== state.repoDir) {
+      return;
+    }
+    state.outbox = null;
+    state.outboxRepoDir = repoDir;
+    if (err.status === 403) {
+      state.outboxForbidden = true;
+      renderOutboxForbidden();
+      rerenderPendingWithOutbox(repoDir);
+      return;
+    }
+    state.outboxForbidden = false;
+    renderOutboxError(err);
+    rerenderPendingWithOutbox(repoDir);
+  }
+}
+
 async function refreshAll() {
-  await Promise.all([loadStatus(), loadBranches(), loadPending(), loadLog(), loadSchedules()]);
+  await Promise.all([loadStatus(), loadBranches(), loadPending(), loadOutbox(), loadLog(), loadSchedules()]);
 }
 
 function renderSchedules(jobs, repoDir) {
@@ -1223,8 +1530,10 @@ els.repoForm.addEventListener("submit", (e) => {
   stopBranchesPolling();
   state.branchesReqSeq++;
   state.schedulesReqSeq++;
+  state.outboxReqSeq++;
   state.repoDir = els.repoInput.value.trim();
   window.localStorage.setItem("aion_sandbox_repo_dir", state.repoDir);
+  resetOutboxForLoading();
   clearBanner();
   refreshAll();
 });

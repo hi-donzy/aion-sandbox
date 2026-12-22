@@ -782,3 +782,126 @@ func TestRingUISchedulesAndHandoff(t *testing.T) {
 		}
 	}
 }
+
+func TestRingUIOutbox(t *testing.T) {
+	boled := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v2/gate/outbox" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("repoDir") == "/forbidden" {
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "AdminToken required for outbox"})
+			return
+		}
+		if q.Get("repoDir") != "/r" || q.Get("box_id") != "box-1" || q.Get("status") != "pending" {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "unexpected outbox query"})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(client.OutboxResponse{
+			RepoDir: "/r",
+			Items: []client.OutboxItem{
+				{
+					ID:            "item-1",
+					Seq:           2,
+					BoxID:         "box-1",
+					Connector:     "email",
+					Operation:     "send",
+					Target:        "alice@example.com",
+					SlotKey:       "slot-1",
+					PayloadSHA256: "payload-sha",
+					Status:        "pending",
+					Preview:       "email send to alice@example.com",
+				},
+			},
+			ProxyStaged: []client.ProxyStagedItem{
+				{
+					ActionID: "act-1",
+					BoxID:    "box-1",
+					Method:   "POST",
+					URL:      "https://api.example.com/v1/send",
+					Host:     "api.example.com",
+					Status:   "staged",
+				},
+			},
+			Counts: client.OutboxCounts{Draft: 1, Pending: 1, Attempted: 0, Unknown: 0, Acked: 2, Cancelled: 0},
+		})
+	}))
+	defer boled.Close()
+
+	cli, err := client.New(client.Config{RemoteURL: boled.URL, Token: "super-secret-bole-token"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := ringui.NewServer(cli, "127.0.0.1:49990")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+
+	// 1. GET /api/outbox forwards query params and returns outbox payload without leaking token.
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/outbox?repoDir=/r&box_id=box-1&status=pending", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/outbox=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "super-secret-bole-token") {
+		t.Fatal("BOLE_TOKEN leaked in /api/outbox response")
+	}
+	var out client.OutboxResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode /api/outbox: %v", err)
+	}
+	if out.RepoDir != "/r" || len(out.Items) != 1 || out.Items[0].BoxID != "box-1" ||
+		len(out.ProxyStaged) != 1 || out.Counts.Pending != 1 || out.Counts.Acked != 2 {
+		t.Fatalf("unexpected /api/outbox payload: %+v", out)
+	}
+
+	// 2. POST /api/outbox is rejected with 405.
+	postReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:49990/api/outbox", nil)
+	postReq.Header.Set("Origin", "http://127.0.0.1:49990")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, postReq)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/outbox, got %d", rec.Code)
+	}
+
+	// 3. 403 from boled passes through with AdminToken message.
+	forbiddenReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/api/outbox?repoDir=/forbidden", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, forbiddenReq)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "AdminToken required") {
+		t.Fatalf("GET /api/outbox forbidden expected 403 pass-through, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Embedded UI contains Gate Outbox Preview card and XSS-safe outbox hooks.
+	idxReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, idxReq)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Gate Outbox Preview") ||
+		!strings.Contains(rec.Body.String(), "aion-guard ring") ||
+		!strings.Contains(rec.Body.String(), "http://127.0.0.1:49991") {
+		t.Fatalf("embedded index.html missing Gate Outbox Preview panel: code=%d", rec.Code)
+	}
+	appReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:49990/app.js", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, appReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /app.js status=%d", rec.Code)
+	}
+	appJS := rec.Body.String()
+	if strings.Contains(appJS, "innerHTML") {
+		t.Fatal("app.js must not use innerHTML")
+	}
+	for _, want := range []string{
+		"/api/outbox", "outboxReqSeq", "Admin token required for detailed Outbox metadata",
+		"item.box_id === cand.branch_id", "brief.draft_previews",
+	} {
+		if !strings.Contains(appJS, want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+}

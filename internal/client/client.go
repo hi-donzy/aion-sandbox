@@ -494,6 +494,29 @@ func (c *Client) GateStage(ctx context.Context, req GateStageRequest) (*GateDraf
 	return &out, nil
 }
 
+// Outbox queries GET /v2/gate/outbox with optional repoDir, box_id, and status filters.
+func (c *Client) Outbox(ctx context.Context, repoDir, boxID, status string) (*OutboxResponse, error) {
+	q := url.Values{}
+	if repoDir != "" {
+		q.Set("repoDir", repoDir)
+	}
+	if boxID != "" {
+		q.Set("box_id", boxID)
+	}
+	if status != "" {
+		q.Set("status", status)
+	}
+	path := "/v2/gate/outbox"
+	if len(q) > 0 {
+		path += "?" + q.Encode()
+	}
+	var out OutboxResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // IsForbidden reports whether err wraps an *APIError with HTTP 403 Forbidden.
 func IsForbidden(err error) bool {
 	var apiErr *APIError

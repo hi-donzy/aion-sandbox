@@ -76,6 +76,23 @@
 
       <section class="card">
         <div class="card-header">
+          <h2>Gate Outbox Preview</h2>
+          <span id="outbox-status" class="pill">--</span>
+        </div>
+        <div id="outbox-counts" class="outbox-counts"></div>
+        <p id="outbox-notice" class="muted hidden"></p>
+        <div id="outbox-items" class="stack">
+          <p class="muted">Loading outbox...</p>
+        </div>
+        <p class="outbox-hint muted">
+          Read-only preview. Egress hold approvals and Point-A retries are handled in the standalone
+          <span class="mono">aion-guard ring</span> console at
+          <span class="mono">http://127.0.0.1:49991</span>.
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
           <h2>Live Branches &amp; Gate</h2>
           <div class="badge-row">
             <span id="gate-pill" class="badge">Gate: --</span>
