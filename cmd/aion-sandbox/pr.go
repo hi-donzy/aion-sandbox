@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -52,6 +53,7 @@ type PRCheckReport struct {
 	Driver           string             `json:"driver,omitempty"`
 	Proof            *client.JudgeProof `json:"proof,omitempty"`
 	Scar             *client.Scar       `json:"scar,omitempty"`
+	StagedDrafts     []client.GateDraft `json:"staged_drafts,omitempty"`
 }
 
 // PRRaceReport is the structured result of `aion-sandbox pr race`.
@@ -104,7 +106,13 @@ func printPRUsage(w io.Writer) {
 	fmt.Fprintln(w, "")
 	fmt.Fprintln(w, "Input modes (mutually exclusive):")
 	fmt.Fprintln(w, "  --patch <file>                         Local unified diff / git patch (<= 2 MiB, no NUL)")
+	fmt.Fprintln(w, "  --pr <owner>/<repo>#<number>           Zero-key GitHub PR diff shorthand (--connector defaults to github)")
 	fmt.Fprintln(w, "  --connector <name> --target <target>   Zero-key /v2/gate/observe fetch with provenance")
+	fmt.Fprintln(w, "")
+	fmt.Fprintln(w, "Pre-Point-A GitHub Outbox staging (pr check only; drafts require human Seal in Ring UI):")
+	fmt.Fprintln(w, "  --stage-comment                        Stage a Markdown verification summary comment draft")
+	fmt.Fprintln(w, "  --stage-status <context>               Stage a GitHub commit status draft (requires --commit-sha)")
+	fmt.Fprintln(w, "  --commit-sha <sha>                     40 or 64 hex commit SHA required by --stage-status")
 }
 
 func randomHex(nBytes int) string {
@@ -123,12 +131,305 @@ func validatePatchSourceFlags(patchFile, connector, target string) error {
 		return errors.New("--patch and --connector/--target are mutually exclusive")
 	}
 	if !patchSet && !connSet && !targSet {
-		return errors.New("either --patch <file> or --connector <name> --target <target> is required")
+		return errors.New("either --patch <file>, --pr <owner>/<repo>#<number>, or --connector <name> --target <target> is required")
 	}
 	if !patchSet && (!connSet || !targSet) {
 		return errors.New("--connector and --target must be provided together")
 	}
 	return nil
+}
+
+// prRef is a validated GitHub pull request reference <owner>/<repo>#<number>.
+type prRef struct {
+	Owner  string
+	Repo   string
+	Number int
+}
+
+func (r prRef) String() string {
+	return fmt.Sprintf("%s/%s#%d", r.Owner, r.Repo, r.Number)
+}
+
+func (r prRef) RepoSlug() string {
+	return r.Owner + "/" + r.Repo
+}
+
+func (r prRef) DiffTarget() string {
+	return "pr-diff:" + r.String()
+}
+
+func validPRRefSegment(name, seg string) error {
+	if seg == "" || seg == "." || seg == ".." {
+		return fmt.Errorf("invalid PR %s %q", name, seg)
+	}
+	for _, c := range seg {
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' {
+			continue
+		}
+		return fmt.Errorf("invalid PR %s %q: only [A-Za-z0-9_.-] allowed", name, seg)
+	}
+	return nil
+}
+
+// parsePRRef strictly validates <owner>/<repo>#<positive-int>.
+func parsePRRef(raw string) (prRef, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return prRef{}, errors.New("--pr must not be empty")
+	}
+	repoPart, numPart, ok := strings.Cut(s, "#")
+	if !ok || repoPart == "" || numPart == "" {
+		return prRef{}, fmt.Errorf("invalid --pr %q (expected <owner>/<repo>#<number>)", s)
+	}
+	owner, repo, ok := strings.Cut(repoPart, "/")
+	if !ok || strings.Contains(repo, "/") {
+		return prRef{}, fmt.Errorf("invalid --pr %q (expected <owner>/<repo>#<number>)", s)
+	}
+	if err := validPRRefSegment("owner", owner); err != nil {
+		return prRef{}, fmt.Errorf("invalid --pr %q: %w", s, err)
+	}
+	if err := validPRRefSegment("repo", repo); err != nil {
+		return prRef{}, fmt.Errorf("invalid --pr %q: %w", s, err)
+	}
+	for _, c := range numPart {
+		if c < '0' || c > '9' {
+			return prRef{}, fmt.Errorf("invalid --pr %q: PR number must be a positive integer", s)
+		}
+	}
+	num, err := strconv.Atoi(numPart)
+	if err != nil || num <= 0 {
+		return prRef{}, fmt.Errorf("invalid --pr %q: PR number must be a positive integer", s)
+	}
+	return prRef{Owner: owner, Repo: repo, Number: num}, nil
+}
+
+// resolvePatchSourceFlags validates the mutually exclusive input mode flags and
+// returns the effective patch/connector/target values plus the parsed PR ref
+// when --pr shorthand is used.
+func resolvePatchSourceFlags(patchFile, connector, target, pr string, prSet bool) (string, string, string, *prRef, error) {
+	patchFile = strings.TrimSpace(patchFile)
+	connector = strings.TrimSpace(connector)
+	target = strings.TrimSpace(target)
+	pr = strings.TrimSpace(pr)
+
+	if prSet && pr == "" {
+		return "", "", "", nil, errors.New("--pr must not be empty")
+	}
+	if pr != "" {
+		if patchFile != "" || target != "" {
+			return "", "", "", nil, errors.New("--pr is mutually exclusive with --patch and --target")
+		}
+		ref, err := parsePRRef(pr)
+		if err != nil {
+			return "", "", "", nil, err
+		}
+		if connector != "" && connector != "github" {
+			return "", "", "", nil, fmt.Errorf("--pr only supports --connector github (got %q)", connector)
+		}
+		return "", "github", ref.DiffTarget(), &ref, nil
+	}
+
+	if err := validatePatchSourceFlags(patchFile, connector, target); err != nil {
+		return "", "", "", nil, err
+	}
+	return patchFile, connector, target, nil, nil
+}
+
+// prStagingPlan captures validated pre-Point-A GitHub outbox staging flags.
+type prStagingPlan struct {
+	Ref         prRef
+	Comment     bool
+	StatusCtx   string
+	CommitSHA   string
+	StageStatus bool
+}
+
+type githubCommentPayload struct {
+	Repo string `json:"repo"`
+	Body string `json:"body"`
+}
+
+type githubStatusPayload struct {
+	Repo        string `json:"repo"`
+	State       string `json:"state"`
+	Context     string `json:"context"`
+	Description string `json:"description"`
+}
+
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(s)
+	return err == nil
+}
+
+// buildPRStagingPlan validates all staging flags up front (fail closed, exit 2)
+// before any backend call is made.
+func buildPRStagingPlan(stageComment bool, stageStatus string, stageStatusSet bool, commitSHA string, commitSHASet bool, connector, target string, ref *prRef) (*prStagingPlan, error) {
+	if stageStatusSet {
+		for _, r := range stageStatus {
+			if r < 0x20 || r == 0x7f {
+				return nil, fmt.Errorf("invalid --stage-status context %q (must be <= 100 chars, no control characters)", stageStatus)
+			}
+		}
+	}
+	stageStatus = strings.TrimSpace(stageStatus)
+	commitSHA = strings.TrimSpace(commitSHA)
+
+	if (commitSHASet || commitSHA != "") && !stageStatusSet {
+		return nil, errors.New("--commit-sha requires --stage-status")
+	}
+	if !stageComment && !stageStatusSet {
+		return nil, nil
+	}
+
+	var resolved prRef
+	switch {
+	case ref != nil:
+		resolved = *ref
+	case strings.TrimSpace(connector) == "github" && strings.HasPrefix(strings.TrimSpace(target), "pr-diff:"):
+		parsed, err := parsePRRef(strings.TrimPrefix(strings.TrimSpace(target), "pr-diff:"))
+		if err != nil {
+			return nil, fmt.Errorf("cannot resolve PR reference from --target: %w", err)
+		}
+		resolved = parsed
+	default:
+		return nil, errors.New("--stage-comment/--stage-status require --pr <owner>/<repo>#<number> (or --connector github --target pr-diff:<owner>/<repo>#<number>)")
+	}
+
+	plan := &prStagingPlan{
+		Ref:         resolved,
+		Comment:     stageComment,
+		StatusCtx:   stageStatus,
+		CommitSHA:   commitSHA,
+		StageStatus: stageStatusSet,
+	}
+	if stageStatusSet {
+		if stageStatus == "" {
+			return nil, errors.New("--stage-status requires a non-empty status context")
+		}
+		if len(stageStatus) > 100 {
+			return nil, fmt.Errorf("invalid --stage-status context %q (must be <= 100 chars, no control characters)", stageStatus)
+		}
+		if commitSHA == "" {
+			return nil, errors.New("--stage-status requires --commit-sha <40-or-64-hex-sha>")
+		}
+		if !isHexSHA(commitSHA) {
+			return nil, fmt.Errorf("invalid --commit-sha %q (must be 40 or 64 hex characters)", commitSHA)
+		}
+	}
+	return plan, nil
+}
+
+func buildPRCommentBody(r PRCheckReport, ref prRef) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### aion-sandbox PR verification: %s\n\n", r.Status)
+	fmt.Fprintf(&b, "- PR: `%s`\n", ref.String())
+	fmt.Fprintf(&b, "- Branch: `%s`\n", r.BranchID)
+	fmt.Fprintf(&b, "- Source: `%s`\n", r.Source)
+	if r.ProvenanceSHA256 != "" {
+		fmt.Fprintf(&b, "- Provenance: `%s`\n", r.ProvenanceSHA256)
+	}
+	fmt.Fprintf(&b, "- Taint watermark: %d\n", r.TaintWatermark)
+	if r.Proof != nil {
+		p := r.Proof
+		if p.ProposalDigest != "" {
+			fmt.Fprintf(&b, "- Proposal digest: `%s`\n", p.ProposalDigest)
+		}
+		if p.RuleSuiteDigest != "" {
+			fmt.Fprintf(&b, "- Rule suite digest: `%s`\n", p.RuleSuiteDigest)
+		}
+		if p.EvidenceDigest != "" {
+			fmt.Fprintf(&b, "- Evidence digest: `%s`\n", p.EvidenceDigest)
+		}
+		fmt.Fprintf(&b, "- Taint level: %d\n", p.Brief.TaintLevel)
+		if len(p.Brief.FilesChanged) > 0 {
+			fmt.Fprintf(&b, "- Files changed: %s\n", strings.Join(p.Brief.FilesChanged, ", "))
+		}
+	}
+	if r.Scar != nil {
+		fmt.Fprintf(&b, "- Scar reason: %s\n", strings.Join(strings.Fields(r.Scar.Reason), " "))
+		if r.Scar.DiffDigest != "" {
+			fmt.Fprintf(&b, "- Diff digest: `%s`\n", r.Scar.DiffDigest)
+		}
+	}
+	b.WriteString("\nStaged outbox draft: no GitHub write occurs until a human signs the Seal in Ring UI.\n")
+	return b.String()
+}
+
+func buildPRStatusDescription(r PRCheckReport) string {
+	var desc string
+	if r.Status == "verified" {
+		desc = fmt.Sprintf("aion-sandbox verified branch %s", r.BranchID)
+	} else if r.Scar != nil && strings.TrimSpace(r.Scar.Reason) != "" {
+		desc = fmt.Sprintf("aion-sandbox pruned branch %s: %s", r.BranchID, r.Scar.Reason)
+	} else {
+		desc = fmt.Sprintf("aion-sandbox pruned branch %s", r.BranchID)
+	}
+	desc = strings.Join(strings.Fields(desc), " ")
+	if rs := []rune(desc); len(rs) > 140 {
+		desc = string(rs[:137]) + "..."
+	}
+	return desc
+}
+
+func stagePRDrafts(ctx context.Context, cli *client.Client, repoDir string, plan *prStagingPlan, report PRCheckReport) ([]client.GateDraft, error) {
+	var drafts []client.GateDraft
+	if plan == nil {
+		return nil, nil
+	}
+	if plan.Comment {
+		payload, err := json.Marshal(githubCommentPayload{
+			Repo: plan.Ref.RepoSlug(),
+			Body: buildPRCommentBody(report, plan.Ref),
+		})
+		if err != nil {
+			return drafts, fmt.Errorf("encode comment draft payload: %w", err)
+		}
+		draft, err := cli.GateStage(ctx, client.GateStageRequest{
+			RepoDir:   repoDir,
+			BoxID:     report.BranchID,
+			Connector: "github",
+			Operation: "comment",
+			Target:    plan.Ref.String(),
+			SlotKey:   "pr-comment:" + report.BranchID,
+			Payload:   payload,
+		})
+		if err != nil {
+			return drafts, fmt.Errorf("stage github comment draft: %w", err)
+		}
+		drafts = append(drafts, *draft)
+	}
+	if plan.StageStatus {
+		state := "failure"
+		if report.Status == "verified" {
+			state = "success"
+		}
+		payload, err := json.Marshal(githubStatusPayload{
+			Repo:        plan.Ref.RepoSlug(),
+			State:       state,
+			Context:     plan.StatusCtx,
+			Description: buildPRStatusDescription(report),
+		})
+		if err != nil {
+			return drafts, fmt.Errorf("encode status draft payload: %w", err)
+		}
+		draft, err := cli.GateStage(ctx, client.GateStageRequest{
+			RepoDir:   repoDir,
+			BoxID:     report.BranchID,
+			Connector: "github",
+			Operation: "status",
+			Target:    plan.Ref.RepoSlug() + "@" + plan.CommitSHA,
+			SlotKey:   "pr-status:" + plan.StatusCtx + ":" + report.BranchID,
+			Payload:   payload,
+		})
+		if err != nil {
+			return drafts, fmt.Errorf("stage github status draft: %w", err)
+		}
+		drafts = append(drafts, *draft)
+	}
+	return drafts, nil
 }
 
 func validatePatchBytes(data []byte) error {
@@ -264,21 +565,25 @@ func resolvePRFormat(fs *flag.FlagSet, format string, jsonOut bool) (string, err
 
 func runPRCheck(ctx context.Context, args []string, shared sharedFlags, getenv func(string) string, stdout, stderr io.Writer) int {
 	var (
-		repoDir     string
-		ruleCmd     string
-		patchFile   string
-		connector   string
-		target      string
-		branchID    string
-		imageName   string
-		objective   string
-		ringID      string
-		format      string
-		timeout     time.Duration
-		pinBase     stringSliceFlag
-		protect     stringSliceFlag
-		allowPrefix stringSliceFlag
-		jsonOut     bool
+		repoDir      string
+		ruleCmd      string
+		patchFile    string
+		connector    string
+		target       string
+		pr           string
+		stageComment bool
+		stageStatus  string
+		commitSHA    string
+		branchID     string
+		imageName    string
+		objective    string
+		ringID       string
+		format       string
+		timeout      time.Duration
+		pinBase      stringSliceFlag
+		protect      stringSliceFlag
+		allowPrefix  stringSliceFlag
+		jsonOut      bool
 	)
 	ringID = strings.TrimSpace(getenv("BOLE_RING_ID"))
 	objective = "Verify untrusted PR patch"
@@ -290,8 +595,12 @@ func runPRCheck(ctx context.Context, args []string, shared sharedFlags, getenv f
 	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
 	fs.StringVar(&ruleCmd, "rule", "", "clean-room Judge verification command")
 	fs.StringVar(&patchFile, "patch", "", "path to local unified diff / git patch file")
+	fs.StringVar(&pr, "pr", "", "GitHub PR reference <owner>/<repo>#<number> (zero-key via connector github)")
 	fs.StringVar(&connector, "connector", "", "zero-key gate connector name")
 	fs.StringVar(&target, "target", "", "zero-key gate target")
+	fs.BoolVar(&stageComment, "stage-comment", false, "stage a GitHub verification summary comment draft (pre-Point-A outbox)")
+	fs.StringVar(&stageStatus, "stage-status", "", "stage a GitHub commit status draft with this context (requires --commit-sha)")
+	fs.StringVar(&commitSHA, "commit-sha", "", "commit SHA (40 or 64 hex) for --stage-status")
 	fs.Var(&pinBase, "pin-base", "base-pinned path that PR patches may not modify (repeatable)")
 	fs.Var(&protect, "protect", "protected path that candidates may not modify (repeatable)")
 	fs.Var(&allowPrefix, "allow-prefix", "allowed write path prefix (repeatable)")
@@ -329,7 +638,24 @@ func runPRCheck(ctx context.Context, args []string, shared sharedFlags, getenv f
 		fmt.Fprintln(stderr, "error: --branch must not be empty")
 		return 2
 	}
-	if err := validatePatchSourceFlags(patchFile, connector, target); err != nil {
+	var prSet, stageStatusSet, commitSHASet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "pr":
+			prSet = true
+		case "stage-status":
+			stageStatusSet = true
+		case "commit-sha":
+			commitSHASet = true
+		}
+	})
+	resolvedPatch, resolvedConnector, resolvedTarget, prRef, err := resolvePatchSourceFlags(patchFile, connector, target, pr, prSet)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: %v\n", err)
+		return 2
+	}
+	stagingPlan, err := buildPRStagingPlan(stageComment, stageStatus, stageStatusSet, commitSHA, commitSHASet, resolvedConnector, resolvedTarget, prRef)
+	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
@@ -349,7 +675,7 @@ func runPRCheck(ctx context.Context, args []string, shared sharedFlags, getenv f
 		return 1
 	}
 
-	src, err := ingestPatch(runCtx, cli, repoDir, branchID, patchFile, connector, target)
+	src, err := ingestPatch(runCtx, cli, repoDir, branchID, resolvedPatch, resolvedConnector, resolvedTarget)
 	if err != nil {
 		var ie *inputError
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -415,8 +741,20 @@ func runPRCheck(ctx context.Context, args []string, shared sharedFlags, getenv f
 	if strings.TrimSpace(report.BranchID) == "" {
 		report.BranchID = branchID
 	}
+	var stageErr error
+	if stagingPlan != nil {
+		drafts, err := stagePRDrafts(runCtx, cli, repoDir, stagingPlan, report)
+		report.StagedDrafts = drafts
+		if err != nil {
+			stageErr = err
+			fmt.Fprintf(stderr, "error: %v\n", err)
+		}
+	}
 	if err := renderPRCheckReport(stdout, format, report); err != nil {
 		fmt.Fprintf(stderr, "error: render report: %v\n", err)
+		return 1
+	}
+	if stageErr != nil {
 		return 1
 	}
 	if report.Status == "verified" {
@@ -432,6 +770,7 @@ func runPRRace(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		patchFile   string
 		connector   string
 		target      string
+		pr          string
 		branchID    string
 		ringID      string
 		format      string
@@ -454,6 +793,7 @@ func runPRRace(ctx context.Context, args []string, shared sharedFlags, getenv fu
 	fs.StringVar(&repoDir, "repo", "", "target repository directory on boled")
 	fs.StringVar(&ruleCmd, "rule", "", "clean-room Judge verification command")
 	fs.StringVar(&patchFile, "patch", "", "path to local unified diff / git patch file")
+	fs.StringVar(&pr, "pr", "", "GitHub PR reference <owner>/<repo>#<number> (zero-key via connector github)")
 	fs.StringVar(&connector, "connector", "", "zero-key gate connector name")
 	fs.StringVar(&target, "target", "", "zero-key gate target")
 	fs.Var(&pinBase, "pin-base", "base-pinned path that PR patches may not modify (repeatable)")
@@ -491,7 +831,14 @@ func runPRRace(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		fmt.Fprintln(stderr, "error: --branch must not be empty")
 		return 2
 	}
-	if err := validatePatchSourceFlags(patchFile, connector, target); err != nil {
+	prSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "pr" {
+			prSet = true
+		}
+	})
+	resolvedPatch, resolvedConnector, resolvedTarget, _, err := resolvePatchSourceFlags(patchFile, connector, target, pr, prSet)
+	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
@@ -563,7 +910,7 @@ func runPRRace(ctx context.Context, args []string, shared sharedFlags, getenv fu
 		return 1
 	}
 
-	src, err := ingestPatch(runCtx, cli, repoDir, branchID, patchFile, connector, target)
+	src, err := ingestPatch(runCtx, cli, repoDir, branchID, resolvedPatch, resolvedConnector, resolvedTarget)
 	if err != nil {
 		var ie *inputError
 		fmt.Fprintf(stderr, "error: %v\n", err)
@@ -713,6 +1060,12 @@ func renderPRCheckText(w io.Writer, r PRCheckReport) error {
 			fmt.Fprintf(w, "scar_output:\n%s\n", strings.TrimSpace(r.Scar.Output))
 		}
 	}
+	if len(r.StagedDrafts) > 0 {
+		fmt.Fprintf(w, "staged_drafts:     %d\n", len(r.StagedDrafts))
+		for _, d := range r.StagedDrafts {
+			fmt.Fprintf(w, "  draft:           id=%s operation=%s target=%s status=%s\n", d.ID, d.Operation, d.Target, d.Status)
+		}
+	}
 	return nil
 }
 
@@ -772,6 +1125,17 @@ func renderPRCheckMarkdown(w io.Writer, r PRCheckReport) error {
 	row("Taint Level", taint)
 	if r.Scar != nil {
 		row("Scar Reason", scarReason)
+	}
+	if len(r.StagedDrafts) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "### Staged Drafts")
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, "| ID | Operation | Target | Status |")
+		fmt.Fprintln(w, "| --- | --- | --- | --- |")
+		for _, d := range r.StagedDrafts {
+			fmt.Fprintf(w, "| %s | %s | %s | %s |\n",
+				mdCell(d.ID), mdCell(d.Operation), mdCell(d.Target), mdCell(d.Status))
+		}
 	}
 	return nil
 }

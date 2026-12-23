@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -1253,4 +1254,622 @@ func TestBuildPatchApplyCommandRejectsOrBypassInPostCmd(t *testing.T) {
 		t.Fatalf("postCmd || bypass ran despite apply failure: %q", out)
 	}
 	assertDirEmpty(t, tmpDir)
+}
+
+func TestCLIPRCheckPRShorthand(t *testing.T) {
+	var (
+		lastGate   client.GateObserveRequest
+		lastEvolve client.EvolveRequest
+		gateCalls  int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			gateCalls++
+			if err := json.NewDecoder(r.Body).Decode(&lastGate); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-pr-42",
+				TaintWatermark:   3,
+				Data:             samplePatch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			if err := json.NewDecoder(r.Body).Decode(&lastEvolve); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: lastEvolve.BranchID,
+				Proof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 3},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--pr", "owner/repo#42", "--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check --pr expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if gateCalls != 1 {
+		t.Fatalf("expected 1 gate observe call, got %d", gateCalls)
+	}
+	if lastGate.Connector != "github" || lastGate.Target != "pr-diff:owner/repo#42" || lastGate.RepoDir != "/repo" {
+		t.Fatalf("unexpected gate observe request: %+v", lastGate)
+	}
+	encodedPatch := base64.StdEncoding.EncodeToString([]byte(samplePatch))
+	if !strings.Contains(lastEvolve.Command, encodedPatch) || !strings.Contains(lastEvolve.Command, "git apply") {
+		t.Fatalf("evolve command did not receive gate-observed diff:\n%s", lastEvolve.Command)
+	}
+	var report PRCheckReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, out.String())
+	}
+	if report.Status != "verified" || report.Source != "connector:github:pr-diff:owner/repo#42" {
+		t.Fatalf("unexpected report source/status: %+v", report)
+	}
+	if report.ProvenanceSHA256 != "prov-pr-42" || report.TaintWatermark != 3 {
+		t.Fatalf("report missing provenance/taint: %+v", report)
+	}
+
+	// Explicit --connector github with --pr is accepted.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--pr", "owner/repo#42", "--connector", "github",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check --pr --connector github expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+
+	// Explicit --connector github --target pr-diff:... continues to work.
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--connector", "github", "--target", "pr-diff:owner/repo#42",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check --connector github --target pr-diff expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastGate.Connector != "github" || lastGate.Target != "pr-diff:owner/repo#42" {
+		t.Fatalf("unexpected gate observe request for explicit target: %+v", lastGate)
+	}
+}
+
+func TestCLIPRRacePRShorthand(t *testing.T) {
+	var (
+		lastGate client.GateObserveRequest
+		lastRace client.RaceAPIPayload
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			if err := json.NewDecoder(r.Body).Decode(&lastGate); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-race-42",
+				TaintWatermark:   1,
+				Data:             samplePatch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/race":
+			if err := json.NewDecoder(r.Body).Decode(&lastRace); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.RaceResult{
+				GoalID:         "g-pr",
+				JudgeMode:      "auto",
+				WinnerBranchID: "b1",
+				WinnerProof:    &client.JudgeProof{Base: "base-0", ProposalDigest: "prop-0"},
+				Outcomes:       []client.BranchOutcome{{BranchID: "b1", Status: "winner"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true",
+		"--pr", "owner/repo#42", "--cmd", "b1=echo 1", "--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr race --pr expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if lastGate.Connector != "github" || lastGate.Target != "pr-diff:owner/repo#42" || lastGate.RepoDir != "/repo" {
+		t.Fatalf("unexpected gate observe request: %+v", lastGate)
+	}
+	if len(lastRace.Race.Candidates) != 1 {
+		t.Fatalf("unexpected race candidates: %+v", lastRace.Race.Candidates)
+	}
+	encodedPatch := base64.StdEncoding.EncodeToString([]byte(samplePatch))
+	if !strings.Contains(lastRace.Race.Candidates[0].Command, encodedPatch) {
+		t.Fatalf("race candidate command missing gate-observed diff:\n%s", lastRace.Race.Candidates[0].Command)
+	}
+	var report PRRaceReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode race report: %v\n%s", err, out.String())
+	}
+	if report.ProvenanceSHA256 != "prov-race-42" || report.TaintWatermark != 1 || report.Source != "connector:github:pr-diff:owner/repo#42" {
+		t.Fatalf("unexpected race report metadata: %+v", report)
+	}
+}
+
+func TestCLIPRCheckStageDrafts(t *testing.T) {
+	const (
+		commitSHA = "0123456789abcdef0123456789abcdef01234567"
+		repoSlug  = "owner/repo"
+		prRefStr  = "owner/repo#42"
+	)
+	var (
+		mode      = "verified"
+		stageFail bool
+		stageReqs []client.GateStageRequest
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-pr-42",
+				TaintWatermark:   2,
+				Data:             samplePatch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			var req client.EvolveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if mode == "pruned_scar" {
+				_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+					Status:   "pruned_scar",
+					BranchID: req.BranchID,
+					Scar: &client.Scar{
+						Base:       "base-0",
+						DiffDigest: "dd-bad",
+						Reason:     "protected path modified",
+						Output:     "FAIL",
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: req.BranchID,
+				Proof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 2},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/stage":
+			if stageFail {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "outbox unavailable"})
+				return
+			}
+			var req client.GateStageRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			stageReqs = append(stageReqs, req)
+			id := "d-comment"
+			if req.Operation == "status" {
+				id = "d-status"
+			}
+			_ = json.NewEncoder(w).Encode(client.GateDraft{
+				ID:            id,
+				BoxID:         req.BoxID,
+				Connector:     req.Connector,
+				Operation:     req.Operation,
+				Target:        req.Target,
+				SlotKey:       req.SlotKey,
+				PayloadSHA256: "payload-sha",
+				Status:        "draft",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	baseArgs := func(extra ...string) []string {
+		args := []string{
+			"pr", "check", "--repo", "/repo", "--rule", "true",
+			"--pr", prRefStr, "--branch", "pr-stage-1",
+		}
+		return append(args, extra...)
+	}
+
+	// Verified: exit 0, success status draft + comment draft.
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), baseArgs(
+		"--stage-comment", "--stage-status", "aion/judge", "--commit-sha", commitSHA, "--format", "json",
+	), getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check staged verified expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(stageReqs) != 2 {
+		t.Fatalf("expected 2 stage requests, got %d", len(stageReqs))
+	}
+	commentReq := stageReqs[0]
+	if commentReq.Connector != "github" || commentReq.Operation != "comment" ||
+		commentReq.Target != prRefStr || commentReq.BoxID != "pr-stage-1" ||
+		commentReq.RepoDir != "/repo" || commentReq.SlotKey != "pr-comment:pr-stage-1" {
+		t.Fatalf("unexpected comment stage request: %+v", commentReq)
+	}
+	var commentPayload map[string]any
+	if err := json.Unmarshal(commentReq.Payload, &commentPayload); err != nil {
+		t.Fatalf("decode comment payload: %v", err)
+	}
+	if len(commentPayload) != 2 || commentPayload["repo"] != repoSlug {
+		t.Fatalf("unexpected comment payload keys/values: %+v", commentPayload)
+	}
+	commentBody, _ := commentPayload["body"].(string)
+	for _, want := range []string{"verified", prRefStr, "pr-stage-1", "prop-0", "rules-digest", "evidence-digest", "hello.txt"} {
+		if !strings.Contains(commentBody, want) {
+			t.Fatalf("comment body missing %q:\n%s", want, commentBody)
+		}
+	}
+	statusReq := stageReqs[1]
+	if statusReq.Connector != "github" || statusReq.Operation != "status" ||
+		statusReq.Target != repoSlug+"@"+commitSHA || statusReq.BoxID != "pr-stage-1" ||
+		statusReq.RepoDir != "/repo" || statusReq.SlotKey != "pr-status:aion/judge:pr-stage-1" {
+		t.Fatalf("unexpected status stage request: %+v", statusReq)
+	}
+	var statusPayload map[string]any
+	if err := json.Unmarshal(statusReq.Payload, &statusPayload); err != nil {
+		t.Fatalf("decode status payload: %v", err)
+	}
+	if len(statusPayload) != 4 ||
+		statusPayload["repo"] != repoSlug ||
+		statusPayload["state"] != "success" ||
+		statusPayload["context"] != "aion/judge" {
+		t.Fatalf("unexpected status payload: %+v", statusPayload)
+	}
+	if desc, _ := statusPayload["description"].(string); !strings.Contains(desc, "verified") || !strings.Contains(desc, "pr-stage-1") {
+		t.Fatalf("unexpected status description: %q", desc)
+	}
+	var report PRCheckReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode report: %v\n%s", err, out.String())
+	}
+	if len(report.StagedDrafts) != 2 {
+		t.Fatalf("report missing staged drafts: %+v", report)
+	}
+	if report.StagedDrafts[0].ID != "d-comment" || report.StagedDrafts[0].Operation != "comment" ||
+		report.StagedDrafts[0].Target != prRefStr || report.StagedDrafts[0].Status != "draft" {
+		t.Fatalf("unexpected comment draft receipt: %+v", report.StagedDrafts[0])
+	}
+	if report.StagedDrafts[1].ID != "d-status" || report.StagedDrafts[1].Operation != "status" ||
+		report.StagedDrafts[1].Target != repoSlug+"@"+commitSHA || report.StagedDrafts[1].Status != "draft" {
+		t.Fatalf("unexpected status draft receipt: %+v", report.StagedDrafts[1])
+	}
+
+	// Text output renders staged drafts.
+	stageReqs = nil
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), baseArgs(
+		"--stage-comment", "--stage-status", "aion/judge", "--commit-sha", commitSHA,
+	), getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check staged text expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"staged_drafts:     2",
+		"id=d-comment operation=comment target=owner/repo#42 status=draft",
+		"id=d-status operation=status target=owner/repo@" + commitSHA + " status=draft",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("text output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// Markdown output renders staged drafts.
+	stageReqs = nil
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), baseArgs(
+		"--stage-comment", "--stage-status", "aion/judge", "--commit-sha", commitSHA, "--format", "markdown",
+	), getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check staged markdown expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	for _, want := range []string{
+		"### Staged Drafts",
+		"| ID | Operation | Target | Status |",
+		"| d-comment | comment | owner/repo#42 | draft |",
+		"| d-status | status | owner/repo@" + commitSHA + " | draft |",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("markdown output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// PR ref inferred from --connector github --target pr-diff:...
+	stageReqs = nil
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--connector", "github", "--target", "pr-diff:" + prRefStr,
+		"--branch", "pr-stage-2", "--stage-comment", "--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("pr check staged via target expected 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(stageReqs) != 1 || stageReqs[0].Operation != "comment" || stageReqs[0].Target != prRefStr ||
+		stageReqs[0].SlotKey != "pr-comment:pr-stage-2" {
+		t.Fatalf("unexpected inferred-ref stage request: %+v", stageReqs)
+	}
+
+	// pruned_scar: exit 1, failure status draft, comment draft still staged.
+	mode = "pruned_scar"
+	stageReqs = nil
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), baseArgs(
+		"--stage-comment", "--stage-status", "aion/judge", "--commit-sha", commitSHA, "--format", "json",
+	), getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("pr check staged pruned_scar expected 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(stageReqs) != 2 {
+		t.Fatalf("expected 2 stage requests for pruned_scar, got %d", len(stageReqs))
+	}
+	var prunedStatus map[string]any
+	if err := json.Unmarshal(stageReqs[1].Payload, &prunedStatus); err != nil {
+		t.Fatalf("decode pruned status payload: %v", err)
+	}
+	if prunedStatus["state"] != "failure" || prunedStatus["context"] != "aion/judge" || prunedStatus["repo"] != repoSlug {
+		t.Fatalf("unexpected pruned status payload: %+v", prunedStatus)
+	}
+	if desc, _ := prunedStatus["description"].(string); !strings.Contains(desc, "pruned") || !strings.Contains(desc, "protected path modified") {
+		t.Fatalf("unexpected pruned status description: %q", desc)
+	}
+	var prunedComment map[string]any
+	if err := json.Unmarshal(stageReqs[0].Payload, &prunedComment); err != nil {
+		t.Fatalf("decode pruned comment payload: %v", err)
+	}
+	prunedBody, _ := prunedComment["body"].(string)
+	for _, want := range []string{"pruned_scar", "protected path modified"} {
+		if !strings.Contains(prunedBody, want) {
+			t.Fatalf("pruned comment body missing %q:\n%s", want, prunedBody)
+		}
+	}
+	report = PRCheckReport{}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("decode pruned report: %v\n%s", err, out.String())
+	}
+	if report.Status != "pruned_scar" || len(report.StagedDrafts) != 2 {
+		t.Fatalf("unexpected pruned report: %+v", report)
+	}
+
+	// Staging failure after Evolve surfaces an error (exit 1).
+	mode = "verified"
+	stageFail = true
+	stageReqs = nil
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), baseArgs(
+		"--stage-comment", "--format", "json",
+	), getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("pr check stage failure expected 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "stage github comment draft") {
+		t.Fatalf("expected clear staging error, got stderr=%q", errBuf.String())
+	}
+}
+
+func TestCLIPRCheckStagingFailClosed(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+	patchPath := writeSamplePatch(t)
+	const sha = "0123456789abcdef0123456789abcdef01234567"
+
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{"pr missing number", []string{"--pr", "owner/repo"}},
+		{"pr zero number", []string{"--pr", "owner/repo#0"}},
+		{"pr negative number", []string{"--pr", "owner/repo#-1"}},
+		{"pr non-numeric number", []string{"--pr", "owner/repo#abc"}},
+		{"pr missing repo", []string{"--pr", "owner#42"}},
+		{"pr dotdot owner", []string{"--pr", "../repo#42"}},
+		{"pr dotdot repo", []string{"--pr", "owner/..#42"}},
+		{"pr extra slash", []string{"--pr", "owner/repo/extra#42"}},
+		{"pr extra hash", []string{"--pr", "owner/repo#42#1"}},
+		{"pr invalid chars", []string{"--pr", "owner/re po#42"}},
+		{"pr overflow number", []string{"--pr", "owner/repo#999999999999999999999999999999"}},
+		{"pr with patch conflict", []string{"--pr", "owner/repo#42", "--patch", patchPath}},
+		{"pr with target conflict", []string{"--pr", "owner/repo#42", "--target", "pr-diff:owner/repo#42"}},
+		{"pr with non-github connector", []string{"--pr", "owner/repo#42", "--connector", "git"}},
+		{"stage-status without commit-sha", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge"}},
+		{"stage-status empty context", []string{"--pr", "owner/repo#42", "--stage-status", "", "--commit-sha", sha}},
+		{"stage-status ESC control char", []string{"--pr", "owner/repo#42", "--stage-status", "aion\x1bjudge", "--commit-sha", sha}},
+		{"stage-status DEL control char", []string{"--pr", "owner/repo#42", "--stage-status", "aion\x7fjudge", "--commit-sha", sha}},
+		{"stage-status leading tab", []string{"--pr", "owner/repo#42", "--stage-status", "\taion/judge", "--commit-sha", sha}},
+		{"stage-status trailing tab", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge\t", "--commit-sha", sha}},
+		{"stage-status leading newline", []string{"--pr", "owner/repo#42", "--stage-status", "\naion/judge", "--commit-sha", sha}},
+		{"stage-status trailing newline", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge\n", "--commit-sha", sha}},
+		{"stage-status bad short sha", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge", "--commit-sha", "abc123"}},
+		{"stage-status bad long sha", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge", "--commit-sha", strings.Repeat("a", 41)}},
+		{"stage-status non-hex sha", []string{"--pr", "owner/repo#42", "--stage-status", "aion/judge", "--commit-sha", strings.Repeat("z", 40)}},
+		{"commit-sha without stage-status", []string{"--pr", "owner/repo#42", "--commit-sha", sha}},
+		{"explicit empty commit-sha without stage-status", []string{"--pr", "owner/repo#42", "--commit-sha", ""}},
+		{"explicit empty pr with patch", []string{"--pr", "", "--patch", patchPath}},
+		{"explicit empty pr alone", []string{"--pr", ""}},
+		{"stage-comment with patch and no pr ref", []string{"--patch", patchPath, "--stage-comment"}},
+		{"stage-status with patch and no pr ref", []string{"--patch", patchPath, "--stage-status", "aion/judge", "--commit-sha", sha}},
+		{"stage-comment with non-pr-diff github target", []string{"--connector", "github", "--target", "owner/repo#42", "--stage-comment"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requests = 0
+			args := append([]string{"pr", "check", "--repo", "/repo", "--rule", "true"}, tc.args...)
+			var out, errBuf bytes.Buffer
+			code := runCLI(context.Background(), args, getenv, &out, &errBuf)
+			if code != 2 {
+				t.Fatalf("expected exit 2, got %d (stderr=%s)", code, errBuf.String())
+			}
+			if requests != 0 {
+				t.Fatalf("expected zero backend HTTP requests on invalid flags, got %d", requests)
+			}
+		})
+	}
+}
+
+func TestCLIPRCheckPartialStagingFailurePreservesReportAndDrafts(t *testing.T) {
+	const (
+		commitSHA = "0123456789abcdef0123456789abcdef01234567"
+		prRefStr  = "owner/repo#42"
+	)
+	var stageOps []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{{RingID: "ring-auto"}})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/observe":
+			_ = json.NewEncoder(w).Encode(client.GateObserveResponse{
+				ProvenanceSHA256: "prov-pr-42",
+				TaintWatermark:   2,
+				Data:             samplePatch,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/evolve":
+			var req client.EvolveRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.EvolveResponse{
+				Status:   "verified",
+				BranchID: req.BranchID,
+				Proof: &client.JudgeProof{
+					Base:            "base-0",
+					ProposalDigest:  "prop-0",
+					RuleSuiteDigest: "rules-digest",
+					EvidenceDigest:  "evidence-digest",
+					Brief:           client.JudgeBrief{FilesChanged: []string{"hello.txt"}, TaintLevel: 2},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/v2/gate/stage":
+			var req client.GateStageRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			stageOps = append(stageOps, req.Operation)
+			if req.Operation == "status" {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "status outbox unavailable"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(client.GateDraft{
+				ID:            "d-comment",
+				BoxID:         req.BoxID,
+				Connector:     req.Connector,
+				Operation:     req.Operation,
+				Target:        req.Target,
+				SlotKey:       req.SlotKey,
+				PayloadSHA256: "payload-sha",
+				Status:        "draft",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "check", "--repo", "/repo", "--rule", "true",
+		"--pr", prRefStr, "--branch", "pr-partial-1",
+		"--stage-comment", "--stage-status", "aion/judge", "--commit-sha", commitSHA,
+		"--format", "json",
+	}, getenv, &out, &errBuf)
+	if code != 1 {
+		t.Fatalf("partial staging failure expected exit 1, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(stageOps) != 2 || stageOps[0] != "comment" || stageOps[1] != "status" {
+		t.Fatalf("expected comment then status stage attempts, got %v", stageOps)
+	}
+	if !strings.Contains(errBuf.String(), "stage github status draft") {
+		t.Fatalf("expected status staging error on stderr, got %q", errBuf.String())
+	}
+	var report PRCheckReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatalf("stdout report missing or invalid after partial staging failure: %v\n%s", err, out.String())
+	}
+	if report.Status != "verified" || report.BranchID != "pr-partial-1" {
+		t.Fatalf("stdout report lost judge verification fields: %+v", report)
+	}
+	if len(report.StagedDrafts) != 1 ||
+		report.StagedDrafts[0].ID != "d-comment" ||
+		report.StagedDrafts[0].Operation != "comment" ||
+		report.StagedDrafts[0].Target != prRefStr {
+		t.Fatalf("stdout report missing already-staged comment draft: %+v", report.StagedDrafts)
+	}
+}
+
+func TestCLIPRRaceExplicitEmptyPRFailsClosed(t *testing.T) {
+	var requests int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	getenv := envForURL(srv.URL)
+	patchPath := writeSamplePatch(t)
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{
+		"pr", "race", "--repo", "/repo", "--rule", "true",
+		"--pr", "", "--patch", patchPath, "--cmd", "b1=echo 1",
+	}, getenv, &out, &errBuf)
+	if code != 2 {
+		t.Fatalf("pr race explicit empty --pr expected exit 2, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if requests != 0 {
+		t.Fatalf("expected zero backend HTTP requests on explicit empty --pr, got %d", requests)
+	}
 }
