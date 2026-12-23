@@ -24,7 +24,23 @@ type sharedFlags struct {
 	remote    string
 	caCert    string
 	token     string
+	tokenSet  bool
 	tokenFile string
+	envToken  string
+}
+
+// tokenFlag binds --token without ever exposing a secret as a flag default.
+// String intentionally returns "" so --help and parse errors cannot print a token.
+type tokenFlag struct {
+	s *sharedFlags
+}
+
+func (f tokenFlag) String() string { return "" }
+
+func (f tokenFlag) Set(v string) error {
+	f.s.token = v
+	f.s.tokenSet = true
+	return nil
 }
 
 func bindSharedFlags(fs *flag.FlagSet, s *sharedFlags, getenv func(string) string) {
@@ -34,23 +50,33 @@ func bindSharedFlags(fs *flag.FlagSet, s *sharedFlags, getenv func(string) strin
 	if s.caCert == "" {
 		s.caCert = getenv("BOLE_CA_CERT")
 	}
-	if s.token == "" {
-		s.token = getenv("BOLE_TOKEN")
-	}
 	if s.tokenFile == "" {
 		s.tokenFile = getenv("BOLE_TOKEN_FILE")
 	}
+	if s.envToken == "" {
+		s.envToken = getenv("BOLE_TOKEN")
+	}
 	fs.StringVar(&s.remote, "remote", s.remote, "boled remote URL (env: BOLE_REMOTE)")
 	fs.StringVar(&s.caCert, "ca-cert", s.caCert, "pinned CA certificate PEM path (env: BOLE_CA_CERT)")
-	fs.StringVar(&s.token, "token", s.token, "bearer token (env: BOLE_TOKEN)")
+	// Never use the token value as the flag default so --help and parse errors
+	// cannot print a secret. tokenSet distinguishes an explicit --token="" from
+	// an omitted flag so an explicit empty value can clear BOLE_TOKEN.
+	fs.Var(tokenFlag{s: s}, "token", "bearer token (env: BOLE_TOKEN)")
 	fs.StringVar(&s.tokenFile, "token-file", s.tokenFile, "path to bearer token file (env: BOLE_TOKEN_FILE)")
+}
+
+func (s sharedFlags) resolveToken() string {
+	if s.tokenSet {
+		return s.token
+	}
+	return s.envToken
 }
 
 func (s sharedFlags) newClient(timeout time.Duration) (*client.Client, error) {
 	return client.New(client.Config{
 		RemoteURL:  s.remote,
 		CACertPath: s.caCert,
-		Token:      s.token,
+		Token:      s.resolveToken(),
 		TokenFile:  s.tokenFile,
 		Timeout:    timeout,
 	})

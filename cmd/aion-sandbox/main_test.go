@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -704,5 +706,115 @@ func TestCLIPendingLogDiscard(t *testing.T) {
 	var discResp client.DiscardResponse
 	if err := json.Unmarshal(out.Bytes(), &discResp); err != nil || discResp.BranchID != "cand-2" || discResp.Status != "discarded" {
 		t.Fatalf("unexpected discard --json: err=%v resp=%+v", err, discResp)
+	}
+}
+
+func TestCLITokenNeverExposedInUsageOutput(t *testing.T) {
+	const secret = "super_secret_token_value"
+	env := map[string]string{
+		"BOLE_TOKEN": secret,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	cases := [][]string{
+		{"run", "--help"},
+		{"run", "--definitely-not-a-flag"},
+		{"--definitely-not-a-flag"},
+		{"mcp", "--print-codex"},
+		{"mcp", "--print-claude"},
+	}
+	for _, args := range cases {
+		var out, errBuf bytes.Buffer
+		_ = runCLI(context.Background(), args, getenv, &out, &errBuf)
+		if strings.Contains(out.String(), secret) {
+			t.Fatalf("args %v leaked BOLE_TOKEN in stdout:\n%s", args, out.String())
+		}
+		if strings.Contains(errBuf.String(), secret) {
+			t.Fatalf("args %v leaked BOLE_TOKEN in stderr:\n%s", args, errBuf.String())
+		}
+	}
+
+	// BOLE_TOKEN must still authenticate requests when --token is not passed.
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "AionOS", Kernel: "Bole", Version: "0.1.2"})
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	env["BOLE_REMOTE"] = srv.URL
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"status"}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("status with BOLE_TOKEN expected exit 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if gotAuth != "Bearer "+secret {
+		t.Fatalf("expected Authorization header from BOLE_TOKEN, got %q", gotAuth)
+	}
+}
+
+func TestCLIExplicitEmptyTokenClearsEnvTokenForTokenFile(t *testing.T) {
+	const (
+		envSecret  = "env_secret_tok"
+		fileSecret = "file_tok"
+	)
+	tokenPath := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(tokenPath, []byte(fileSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write token file: %v", err)
+	}
+
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(client.HealthResponse{Status: "ok", AuthRequired: true})
+		case "/v2/architecture":
+			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{OS: "AionOS", Kernel: "Bole", Version: "0.1.2"})
+		case "/v2/rings":
+			_ = json.NewEncoder(w).Encode([]client.RingIdentity{})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	env := map[string]string{
+		"BOLE_REMOTE": srv.URL,
+		"BOLE_TOKEN":  envSecret,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	var out, errBuf bytes.Buffer
+	code := runCLI(context.Background(), []string{"status", "--help"}, getenv, &out, &errBuf)
+	if strings.Contains(out.String()+errBuf.String(), envSecret) {
+		t.Fatalf("status --help leaked BOLE_TOKEN:\nstdout=%s\nstderr=%s", out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(context.Background(), []string{"status", "--token=", "--token-file", tokenPath}, getenv, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("status with explicit empty --token and --token-file expected exit 0, got %d (stderr=%s)", code, errBuf.String())
+	}
+	if len(auths) == 0 {
+		t.Fatal("expected at least one authenticated request")
+	}
+	for _, auth := range auths {
+		if auth != "Bearer "+fileSecret {
+			t.Fatalf("expected Authorization header from token file %q, got %q", "Bearer "+fileSecret, auth)
+		}
+		if strings.Contains(auth, envSecret) {
+			t.Fatalf("Authorization header used BOLE_TOKEN instead of token file: %q", auth)
+		}
 	}
 }
