@@ -218,7 +218,7 @@ func TestCLIMCPStdioBridge(t *testing.T) {
 	}
 	if !strings.Contains(lines[0], `"protocolVersion":"2024-11-05"`) ||
 		!strings.Contains(lines[0], `"name":"aion-sandbox-mcp"`) ||
-		!strings.Contains(lines[0], `"version":"0.1.1"`) {
+		!strings.Contains(lines[0], `"version":"0.1.2"`) {
 		t.Fatalf("unexpected initialize response: %s", lines[0])
 	}
 	if !strings.Contains(lines[1], `"bole_status"`) || !strings.Contains(lines[1], `"bole_handoff"`) {

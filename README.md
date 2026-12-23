@@ -55,7 +55,10 @@ Shared flags can be passed before or after the subcommand, or supplied via envir
 | `discard` | Discard a pending candidate branch and record a Scar | `--repo`, `--branch`, `--reason`, `--json` |
 | `log` | Print recent `COMMITTED` / `SCAR` ledger entries | `--repo`, `--limit` (default `20`, `0` for all), `--json` |
 | `ring` | Start the local loopback Sovereign Ring UI server | `--listen` (default `127.0.0.1:49990`) |
-| `version` | Print version information (`aion-sandbox 0.1.1`) | — |
+| `mcp` | Run the built-in stdio MCP bridge (13 proposal-only/read-only tools) or print client config snippets | `--print-codex`, `--print-claude` |
+| `handoff` | Inspect (`--inspect`) or perform a cross-model agent handoff via `/v2/handoff` | `--repo`, `--inspect`, `--task`, `--goal`, `--from`, `--to`, `--clearance`, `--branch`, `--image`, `--json`, `-- <cmd...>` |
+| `schedule` | Manage autonomous scheduled jobs via `/v2/schedules` (`list`, `add`, `run`) | `--repo`, `--id`, `--name`, `--interval`, `--rule`, `--pin-base`, `--protect`, `--allow-prefix`, `--image`, `--objective`, `--ring-id`, `--enabled`, `--high-risk`, `--json` |
+| `version` | Print version information (`aion-sandbox 0.1.2`) | — |
 
 ## End-to-End Zero-Credential Workflow
 
@@ -113,16 +116,28 @@ aion-sandbox discard --repo /srv/repos/example --branch b2 --reason "superseded"
 aion-sandbox log --repo /srv/repos/example --limit 20
 ```
 
-## PR Verification (v0.1.1)
+## MCP Bridge, Handoff, and Schedules (v0.1.2)
 
-`aion-sandbox` v0.1.1 adds a PR-focused verification surface built on the `boled v0.1.4` proof contract:
+`aion-sandbox` v0.1.2 adds:
+
+- **Built-in MCP bridge (`aion-sandbox mcp`)**: A stdlib-only newline-delimited JSON-RPC 2.0 stdio server exposing 13 proposal-only/read-only `boled` tools over pinned TLS 1.3. `--print-codex` and `--print-claude` emit ready-to-paste client configuration snippets using `BOLE_TOKEN_FILE` (never a raw token).
+- **Handoff (`aion-sandbox handoff`)**: `--inspect` reads the handoff view via `GET /v2/handoff`; without `--inspect`, performs a live cross-model handoff via `POST /v2/handoff` (`--goal`, `--to`, optional `--from`, `--clearance`, `--branch`, `--image`, and `-- <cmd...>`).
+- **Schedules (`aion-sandbox schedule <list|add|run>`)**: List scheduled jobs, register a new job, or trigger a job immediately through `/v2/schedules`.
+- **Ring UI (`:49990`)**: Adds schedule visibility (`GET /api/schedules`, `POST /api/schedules/run`) and Gate Outbox draft preview cards (`GET /api/outbox`), including draft preview rendering for pre-Point-A staging.
+- **`pr check` / `pr race` shorthand and Outbox staging**: Both commands accept the zero-key `--pr <owner>/<repo>#<number>` GitHub shorthand (`--connector github`). `pr check` also accepts `--stage-comment`, `--stage-status <context>`, and `--commit-sha <sha>` to stage pre-Point-A GitHub comment/status drafts in the Outbox; drafts still require human Seal in the Ring UI. Patch application inside the target sandbox image uses `git apply` when available, otherwise `patch -p1`.
+
+## PR Verification (v0.1.2)
+
+`aion-sandbox` v0.1.2 includes the PR-focused verification surface built on the `boled v0.1.4` proof contract:
 
 - **`verify`**: Re-verifies a pending candidate branch via `POST /v2/verify`. Exits `0` when `status == "verified"` and `1` when pruned or rejected (including `409` stale-base conflicts).
 - **Pinned-base and protected rules**: `run`, `race`, `pr check`, and `pr race` accept repeatable `--pin-base` (`RuleSuite.PinnedBasePaths`) and `--protect` (`RuleSuite.ProtectedPaths`); PR commands also accept repeatable `--allow-prefix` (`RuleSuite.AllowedPrefixes`).
 - **`pr check`**: Verifies a PR patch through `POST /v2/evolve` with a clean-room Judge rule. Input is mutually exclusive:
   - `--patch <file>` reads a local unified diff / git patch (fail-closed: non-empty, `<= 2 MiB`, no NUL bytes).
+  - `--pr <owner>/<repo>#<number>` is a zero-key GitHub PR diff shorthand (`--connector` defaults to `github`).
   - `--connector <name> --target <target>` performs a zero-key `POST /v2/gate/observe` fetch and records `provenance_sha256` and `taint_watermark` in the report.
-  - The patch is applied inside the sandbox via a base64-encoded POSIX `sh` wrapper (`patch -p1 --batch --forward --no-backup-if-mismatch`, with `git apply` fallback) and a `trap`-cleaned temp file.
+  - The patch is applied inside the target sandbox image via a base64-encoded POSIX `sh` wrapper (`git apply` when available, otherwise `patch -p1 --batch --forward --no-backup-if-mismatch`) and a `trap`-cleaned temp file.
+  - `--stage-comment`, `--stage-status <context>`, and `--commit-sha <sha>` stage pre-Point-A GitHub comment/status drafts in the Gate Outbox for human Seal in the Ring UI.
 - **`pr race`**: Wraps each competing strategy command (`--cmd <branch=command>` or `-- <cmd...>` with `--count 1..8`) in the same patch-apply wrapper and dispatches `POST /v2/race`.
 - **CI reports**: `pr check` and `pr race` render `--format text|json|markdown` (`--json` is an alias for `--format json`). The Markdown table is suitable for GitHub PR comments and `GITHUB_STEP_SUMMARY`.
 - **Contract-bound Judge proof in Ring UI**: Candidate cards display `goal_digest`, `rule_suite_digest`, and `evidence_digest` when present (truncated with full-value tooltips) and include a `Re-verify` button backed by `POST /api/verify`.

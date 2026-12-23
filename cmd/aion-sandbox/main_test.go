@@ -22,7 +22,7 @@ func TestCLIVersion(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
 	}
-	if strings.TrimSpace(out.String()) != "aion-sandbox 0.1.1" {
+	if strings.TrimSpace(out.String()) != "aion-sandbox 0.1.2" {
 		t.Fatalf("unexpected version output: %q", out.String())
 	}
 }
@@ -36,7 +36,7 @@ func TestCLIStatus(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(client.ArchitectureResponse{
 				OS:         "AionOS",
 				Kernel:     "Bole",
-				Version:    "0.1.1",
+				Version:    "0.1.2",
 				JudgeMode:  "air-gapped-microvm",
 				JudgeID:    "judge-0",
 				BaseState:  "base-0",
@@ -64,7 +64,7 @@ func TestCLIStatus(t *testing.T) {
 		t.Fatalf("expected exit 0, got %d (stderr=%s)", code, errBuf.String())
 	}
 	got := out.String()
-	for _, want := range []string{"AionOS / Bole 0.1.1", "air-gapped-microvm", "ring-abc"} {
+	for _, want := range []string{"AionOS / Bole 0.1.2", "air-gapped-microvm", "ring-abc"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("status output missing %q:\n%s", want, got)
 		}

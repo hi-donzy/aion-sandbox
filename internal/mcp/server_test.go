@@ -299,7 +299,7 @@ func TestInitializePingToolsListAndNotifications(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	resps := runSession(t, srv,
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`,
@@ -327,7 +327,7 @@ func TestInitializePingToolsListAndNotifications(t *testing.T) {
 		t.Fatalf("decode initialize: %v", err)
 	}
 	if initRes.ProtocolVersion != "2024-11-05" || initRes.Capabilities.Tools == nil ||
-		initRes.ServerInfo.Name != "aion-sandbox-mcp" || initRes.ServerInfo.Version != "0.1.1" {
+		initRes.ServerInfo.Name != "aion-sandbox-mcp" || initRes.ServerInfo.Version != "0.1.2" {
 		t.Fatalf("unexpected initialize result: %+v", initRes)
 	}
 	if string(resps[0].ID) != "1" {
@@ -388,8 +388,8 @@ func TestInitializePingToolsListAndNotifications(t *testing.T) {
 	if err := json.Unmarshal(defResps[0].Result, &defInit); err != nil {
 		t.Fatal(err)
 	}
-	if defInit.ServerInfo.Version != "0.1.1" {
-		t.Fatalf("expected default version 0.1.1, got %q", defInit.ServerInfo.Version)
+	if defInit.ServerInfo.Version != "0.1.2" {
+		t.Fatalf("expected default version 0.1.2, got %q", defInit.ServerInfo.Version)
 	}
 }
 
@@ -399,7 +399,7 @@ func TestProtocolErrors(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	// Parse error (-32700) still returns a response with id null.
 	resps := runSession(t, srv, `{"jsonrpc":"2.0","id":1,`)
@@ -451,7 +451,7 @@ func TestInvalidRequestEnvelopeNeverInvokesTools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	cases := []struct {
 		line   string
@@ -498,7 +498,7 @@ func TestHandoffStepFailedPreservesReceipt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	resp := callTool(t, srv, "bole_handoff", map[string]any{
 		"repoDir": "/repo", "goalID": "goal-step-failed", "toAgent": "agent-b", "toClearance": 1,
@@ -521,7 +521,7 @@ func TestToolCallsHappyPaths(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	// bole_status
 	isErr, text := decodeToolContent(t, callTool(t, srv, "bole_status", map[string]any{}))
@@ -695,7 +695,7 @@ func TestToolArgumentValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &Server{Client: cli, Version: "0.1.1"}
+	srv := &Server{Client: cli, Version: "0.1.2"}
 
 	// Missing required / invalid arguments must map to JSON-RPC -32602.
 	badCalls := []struct {

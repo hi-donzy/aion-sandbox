@@ -18,7 +18,7 @@ import (
 
 const (
 	protocolVersion = "2024-11-05"
-	defaultVersion  = "0.1.1"
+	defaultVersion  = "0.1.2"
 	serverName      = "aion-sandbox-mcp"
 
 	codeParseError     = -32700
